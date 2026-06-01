@@ -1,0 +1,32 @@
+# Virtual environments
+backend/venv/
+
+# Node modules
+frontend/node_modules/
+
+# PID files (start.sh)
+.pids/
+
+# Database
+backend/data/*.db
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+
+# Build artifacts
+frontend/dist/
+
+# Runtime / test artifacts
+frontend/test-results/
+.playwright-mcp/
+.nezha/
+
+# Large generated files
+*.tar
+stats-*.png
+
+# IDE / editor artifacts
+*~

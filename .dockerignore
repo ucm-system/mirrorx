@@ -1,0 +1,17 @@
+.git
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.coverage
+htmlcov
+venv
+node_modules
+frontend/dist
+frontend/test-results
+frontend/playwright-report
+*.md
+!README.md
+data/
+*.db
+.env

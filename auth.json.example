@@ -1,0 +1,10 @@
+{
+  "auths": {
+    "registry.dev.huawei.com": {
+      "auth": "YWRtaW46SGFyYm9yMTIzNDU="
+    },
+    "docker.io": {
+      "auth": "YWRtaW46SGFyYm9yMTIzNDU="
+    }
+  }
+}
