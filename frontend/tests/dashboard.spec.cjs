@@ -477,8 +477,8 @@ test.describe("MirrorX Dashboard", () => {
     await page.getByRole("radio", { name: "定时任务" }).click();
     await page.getByPlaceholder("docker.io/library/nginx:latest").fill("docker.io/library/nginx:latest");
     await page
-      .getByPlaceholder("registry.dev.huawei.com/flash_stor/nginx:latest")
-      .fill("registry.dev.huawei.com/flash_stor/nginx:latest");
+      .getByPlaceholder("registry.example.com/your-project/nginx:latest")
+      .fill("registry.example.com/your-project/nginx:latest");
     await page.getByPlaceholder("0 2 * * *").fill("0 3 * * *");
 
     // cron describe 预览（防抖 300ms）
@@ -501,8 +501,8 @@ test.describe("MirrorX Dashboard", () => {
     await expect(page.getByPlaceholder("0 2 * * *")).not.toBeVisible();
     await page.getByPlaceholder("docker.io/library/nginx:latest").fill("docker.io/nginx:latest");
     await page
-      .getByPlaceholder("registry.dev.huawei.com/flash_stor/nginx:latest")
-      .fill("registry.dev.huawei.com/flash_stor/nginx:latest");
+      .getByPlaceholder("registry.example.com/your-project/nginx:latest")
+      .fill("registry.example.com/your-project/nginx:latest");
     await page.getByRole("button", { name: "创建并执行" }).click();
     await expect(page.getByText("任务已创建")).toBeVisible();
 
@@ -518,7 +518,7 @@ test.describe("MirrorX Dashboard", () => {
     await page.getByRole("radio", { name: "仓库同步" }).click();
     // 仓库字段替代镜像字段显示，Cron 可选
     await page.getByPlaceholder("quay.io/ascend/vllm-ascend 或 quay.io/ascend").fill("quay.io/ascend");
-    await page.getByPlaceholder("registry.dev.huawei.com/flash_stor").fill("registry.dev.huawei.com/flash_stor");
+    await page.getByPlaceholder("registry.example.com/your-project").fill("registry.example.com/your-project");
     await expect(page.getByPlaceholder("0 2 * * *")).toBeVisible();
     await page.getByRole("button", { name: "创建", exact: true }).click();
     await expect(page.getByText("任务已创建")).toBeVisible();
