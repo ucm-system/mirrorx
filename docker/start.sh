@@ -2,8 +2,11 @@
 set -e
 cd /app
 
-# Run database migrations
-alembic upgrade head 2>/dev/null || echo "[WARN] Alembic migration failed, continuing..."
+# Schema management is handled by the app at startup (app/database.py
+# init_db): it migrates managed databases, stamps + upgrades legacy
+# databases without migration history, and creates fresh ones. An explicit
+# `alembic upgrade head` here would break on legacy databases (the initial
+# migration would clash with existing columns).
 
 # Start uvicorn in background
 uvicorn app.main:app --host 127.0.0.1 --port 8000 &

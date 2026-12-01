@@ -30,3 +30,25 @@ stats-*.png
 
 # IDE / editor artifacts
 *~
+
+# ── Local credentials & private data (never commit) ──────────
+auth.json
+backend/venv-win/
+backend/data/
+
+# ── Local tooling / process dirs ─────────────────────────────
+.agents/
+.zcode/
+.oil-ui/
+shots/
+ux-review/
+frontend/playwright-report/
+frontend/coverage/
+
+# Stray root artifacts (root duplicate of docs/DESIGN.md, stray lockfile)
+/DESIGN.md
+/package-lock.json
+/manifest.json
+
+# UI review process artifacts
+/review-tmp/

@@ -10,11 +10,11 @@ MirrorX 是一个容器镜像同步系统，用于将公网镜像（如 docker.i
 
 | 项目 | 配置 |
 |------|------|
-| 目标私有仓库 | `registry.dev.huawei.com/flash_stor/` |
+| 目标私有仓库 | `registry.example.com/your-project/` |
 | 源镜像 | 公网仓库（如 `docker.io`、`docker.1ms.run` 等） |
 | 网络 | 源站需通过代理访问，目标仓库直连 |
 | 代理地址 | `http://proxyjp.huawei.com:8080` |
-| NO_PROXY | `registry.dev.huawei.com,localhost,127.0.0.1,10.*,100.*,172.*` |
+| NO_PROXY | `registry.example.com,localhost,127.0.0.1,10.*,100.*,172.*` |
 | 时区 | Asia/Shanghai（东八区） |
 | 架构 | x86_64 (amd64) + arm64 (aarch64) |
 

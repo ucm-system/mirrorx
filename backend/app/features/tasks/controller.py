@@ -15,8 +15,12 @@ from app.database import get_db
 from app.features.tasks.service import TaskService
 from app.features.tasks.schemas import (
     ActionResponse,
+    BatchActionRequest,
+    BatchActionResponse,
+    BatchActionResult,
     BatchTaskCreate,
     BatchTaskResponse,
+    ChildrenStats,
     LogResponse,
     PaginatedTasks,
     TaskResponse,
@@ -102,22 +106,41 @@ def batch_create_tasks(
 @router.get("", response_model=PaginatedTasks)
 def list_tasks(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
-    limit: int = Query(50, ge=1, le=200, description="Max records to return"),
+    limit: int = Query(50, ge=1, le=1000, description="Max records to return"),
     status: str = Query(None, description="Filter by task status (active/paused/completed)"),
     last_status: str = Query(None, description="Filter by execution result (queued/running/success/failed)"),
     task_type: str = Query(None, description="Filter by task type"),
     search: str = Query(None, description="Search source/target image"),
+    parent_id: int = Query(None, description="Filter child tasks of a repo task by its id"),
     service: TaskService = Depends(get_task_service),
 ):
     """List sync tasks with pagination and optional filtering."""
-    items, total = service.list_tasks(skip, limit, status, last_status, task_type, search)
-    return PaginatedTasks(items=items, total=total, skip=skip, limit=limit)
+    items, total = service.list_tasks(skip, limit, status, last_status, task_type, search, parent_id)
+    # Aggregate children progress for repo parent rows (single grouped query)
+    repo_parent_ids = [t.id for t in items if t.task_type == "repo" and t.parent_id is None]
+    children_map = service.repo.get_children_counts(repo_parent_ids) if repo_parent_ids else {}
+    responses = []
+    for t in items:
+        resp = TaskResponse.model_validate(t)
+        if t.id in children_map:
+            resp.children_stats = ChildrenStats(**children_map[t.id])
+        responses.append(resp)
+    return PaginatedTasks(items=responses, total=total, skip=skip, limit=limit)
 
 
 @router.get("/{task_id}", response_model=TaskResponse)
 def get_task(task_id: int, service: TaskService = Depends(get_task_service)):
     """Get a single sync task by ID."""
-    return service.get_task(task_id)
+    task = service.get_task(task_id)
+    # Repo parents also carry child progress so the children view (parent_id filter)
+    # can show per-parent stats instead of the global ones.
+    if task.task_type == "repo" and task.parent_id is None:
+        children_map = service.repo.get_children_counts([task.id])
+        if task.id in children_map:
+            resp = TaskResponse.model_validate(task)
+            resp.children_stats = ChildrenStats(**children_map[task.id])
+            return resp
+    return task
 
 
 @router.put("/{task_id}", response_model=TaskResponse)
@@ -139,14 +162,71 @@ def delete_task(task_id: int, service: TaskService = Depends(get_task_service)):
 
 
 @router.post("/{task_id}/run", response_model=ActionResponse)
-def run_task(task_id: int, service: TaskService = Depends(get_task_service)):
+def run_task(
+    task_id: int,
+    force_full: bool = Query(False, description="Repo tasks: skip target diff and re-sync all tags"),
+    service: TaskService = Depends(get_task_service),
+):
     """Queue a sync task for execution.
 
     Sets task status to 'queued'. The queue runner will pick it up
-    when a sync slot is available (max 3 concurrent).
+    when a sync slot is available (max 3 concurrent). For repo tasks,
+    force_full re-syncs every tag even if it already exists on target.
     """
-    service.run_task(task_id)
+    service.run_task(task_id, force_full=force_full)
     return ActionResponse(message=f"Task {task_id} queued for execution", task_id=task_id)
+
+
+@router.post("/batch-delete", response_model=BatchActionResponse)
+def batch_delete_tasks(
+    batch: BatchActionRequest, service: TaskService = Depends(get_task_service)
+):
+    """Delete multiple tasks. Repo parents cascade to their children."""
+    result = service.batch_delete(batch.ids)
+    return BatchActionResponse(
+        total=result["total"], succeeded=result["succeeded"],
+        failed=result["failed"],
+        results=[BatchActionResult(**r) for r in result["results"]],
+    )
+
+
+@router.post("/batch-cancel", response_model=BatchActionResponse)
+async def batch_cancel_tasks(
+    batch: BatchActionRequest, service: TaskService = Depends(get_task_service)
+):
+    """Cancel multiple queued/running tasks."""
+    result = await service.batch_cancel(batch.ids)
+    return BatchActionResponse(
+        total=result["total"], succeeded=result["succeeded"],
+        failed=result["failed"],
+        results=[BatchActionResult(**r) for r in result["results"]],
+    )
+
+
+@router.post("/{task_id}/children/cancel", response_model=ActionResponse)
+def cancel_all_children(task_id: int, service: TaskService = Depends(get_task_service)):
+    """Cancel all queued/running children of a repo task (keep history)."""
+    count = service.cancel_all_children(task_id)
+    return ActionResponse(message=f"Cancelled {count} queued child tasks of task {task_id}", task_id=task_id)
+
+
+@router.post("/{task_id}/children/delete", response_model=ActionResponse)
+def delete_all_children(task_id: int, service: TaskService = Depends(get_task_service)):
+    """Delete all children of a repo task (keep the parent)."""
+    count = service.delete_all_children(task_id)
+    return ActionResponse(message=f"Deleted {count} child tasks of task {task_id}", task_id=task_id)
+
+
+@router.post("/{task_id}/cancel", response_model=ActionResponse)
+async def cancel_task(task_id: int, service: TaskService = Depends(get_task_service)):
+    """Cancel a queued or running task.
+
+    Queued tasks are unqueued immediately. Running tasks have their
+    background execution cancelled (the skopeo subprocess is killed) and
+    the task is marked 'cancelled'. Cancelled tasks can be run again.
+    """
+    message = await service.cancel_task(task_id)
+    return ActionResponse(message=f"Task {task_id} {message}", task_id=task_id)
 
 
 @router.post("/{task_id}/pause", response_model=ActionResponse)
@@ -181,6 +261,26 @@ def batch_run_tasks(service: TaskService = Depends(get_task_service)):
 # ── Logs ──────────────────────────────────────────────────────
 
 
+def _task_exists_and_not_running(task_id: int) -> bool:
+    """Check whether the task exists in the DB and is no longer running.
+
+    Called from the SSE generator OUTSIDE the stream lock: the DB query must
+    never run while holding _stream_lock, because execution._output_cb also
+    acquires that lock from the event loop - a slow query under the lock
+    would stall every running sync's output callback (and with it the whole
+    event loop, including /health).
+    """
+    from app.database import SessionLocal
+    from app.models import SyncTask
+
+    db = SessionLocal()
+    try:
+        task = db.get(SyncTask, task_id)
+        return bool(task) and task.last_status != "running"
+    finally:
+        db.close()
+
+
 @router.get("/{task_id}/logs/stream")
 async def stream_logs(task_id: int, service: TaskService = Depends(get_task_service)):
     """Server-Sent Events: stream real-time sync output for a task.
@@ -190,6 +290,14 @@ async def stream_logs(task_id: int, service: TaskService = Depends(get_task_serv
     Stream ends with a `done` event when the buffer is cleared.
 
     If task is not currently running, waits up to 30 seconds for it to start.
+
+    Lock discipline: _stream_lock is a threading.Lock also taken by
+    execution._output_cb on the event loop. This generator therefore only
+    *snapshots* data under the lock (copy new lines, check buffer existence);
+    JSON serialization, `yield` and DB polling all happen outside the lock.
+    Holding the lock across a `yield` would block the output callback for as
+    long as a slow SSE client applies backpressure on send(), stalling the
+    entire event loop.
     """
     # Validate task exists
     service.get_task(task_id)
@@ -216,49 +324,50 @@ async def stream_logs(task_id: int, service: TaskService = Depends(get_task_serv
         no_new_data_count = 0
 
         while True:
-            # Send any new lines in the buffer
+            # ── Snapshot under the lock: no yield / await / DB here ──
             with _stream_lock:
-                if task_id not in _stream_buffers:
-                    # Buffer was cleared, task completed
-                    # Send remaining lines first
-                    current_len = len(buf)
-                    for i in range(last_idx, current_len):
-                        data = json.dumps({"line": buf[i], "task_id": task_id})
-                        yield f"data: {data}\n\n"
-                    yield f"data: {json.dumps({'done': True, 'task_id': task_id})}\n\n"
-                    logger.info("SSE stream done for task %d (buffer cleared)", task_id)
-                    break
+                buffer_alive = task_id in _stream_buffers
+                pending_lines = [buf[i] for i in range(last_idx, len(buf))]
 
-                current_len = len(buf)
-                if current_len > last_idx:
-                    new_lines = current_len - last_idx
-                    for i in range(last_idx, current_len):
-                        data = json.dumps({"line": buf[i], "task_id": task_id})
-                        yield f"data: {data}\n\n"
-                    logger.debug("SSE sent %d lines for task %d", new_lines, task_id)
-                    last_idx = current_len
-                    no_new_data_count = 0
-                else:
-                    no_new_data_count += 1
-                    # If no new data for 60 iterations (18 seconds), check if task still running
-                    if no_new_data_count > 60:
-                        # Check task status in database
-                        from app.database import SessionLocal
-                        from app.models import SyncTask
-                        db = SessionLocal()
-                        try:
-                            task = db.get(SyncTask, task_id)
-                            if task and task.last_status != "running":
-                                yield f"data: {json.dumps({'done': True, 'task_id': task_id})}\n\n"
-                                logger.info("SSE stream done for task %d (task not running)", task_id)
-                                break
-                        finally:
-                            db.close()
-                        no_new_data_count = 0
+            # ── Serialize and send OUTSIDE the lock (yield points) ──
+            for line in pending_lines:
+                data = json.dumps({"line": line, "task_id": task_id})
+                yield f"data: {data}\n\n"
+            if pending_lines:
+                logger.debug("SSE sent %d lines for task %d", len(pending_lines), task_id)
+                last_idx += len(pending_lines)
+                no_new_data_count = 0
+            else:
+                no_new_data_count += 1
+
+            if not buffer_alive:
+                # Buffer was cleared, task completed.
+                # Remaining lines were already sent from the snapshot above.
+                yield f"data: {json.dumps({'done': True, 'task_id': task_id})}\n\n"
+                logger.info("SSE stream done for task %d (buffer cleared)", task_id)
+                break
+
+            # If no new data for 60 iterations (18 seconds), check if task
+            # still running — DB access stays outside the lock.
+            if no_new_data_count > 60:
+                no_new_data_count = 0
+                if _task_exists_and_not_running(task_id):
+                    yield f"data: {json.dumps({'done': True, 'task_id': task_id})}\n\n"
+                    logger.info("SSE stream done for task %d (task not running)", task_id)
+                    break
 
             await asyncio.sleep(0.3)
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            # Disable intermediary buffering (nginx/ingress) so SSE events
+            # reach the client immediately instead of being buffered.
+            "X-Accel-Buffering": "no",
+            "Cache-Control": "no-cache",
+        },
+    )
 
 
 @router.get("/{task_id}/logs", response_model=list[LogResponse])

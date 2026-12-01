@@ -27,6 +27,12 @@ class SyncTask(Base):
     dest_tls_verify = Column(Boolean, nullable=False, default=True)
     last_run_time = Column(DateTime, nullable=True)
     last_status = Column(String(20), nullable=True, default="")  # success / failed
+    # Repo-sync fields (nullable for regular image tasks).
+    source_repo = Column(String(500), nullable=True)  # e.g. quay.io/ascend or quay.io/ascend/vllm-ascend
+    target_repo = Column(String(500), nullable=True)  # target prefix, e.g. registry.example.com/ascend
+    repo_scope = Column(String(20), nullable=True)  # image (all tags) / namespace (all repos under it)
+    tag_filter = Column(String(200), nullable=True)  # optional regex on tags
+    parent_id = Column(Integer, nullable=True, index=True)  # child tasks of a repo-sync task
     created_at = Column(DateTime, nullable=False, default=_utcnow)
     updated_at = Column(DateTime, nullable=False, default=_utcnow, onupdate=_utcnow)
 

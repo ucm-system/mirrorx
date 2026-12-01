@@ -38,7 +38,7 @@ class AgentImportRequest(BaseModel):
     target_registry: Optional[str] = Field(
         None,
         description="Target registry base URL (optional, uses default if not provided)",
-        examples=["registry.dev.huawei.com/flash_stor"]
+        examples=["registry.example.com/your-project"]
     )
     execute: bool = Field(
         True,
@@ -69,7 +69,7 @@ class AgentImportResponse(BaseModel):
 # ── Default Settings ────────────────────────────────────────────
 
 
-DEFAULT_TARGET_REGISTRY = "registry.dev.huawei.com/flash_stor"
+DEFAULT_TARGET_REGISTRY = "registry.example.com/your-project"
 
 
 def extract_image_name(source_image: str) -> str:
@@ -113,7 +113,7 @@ async def agent_import_images(
     **Default Settings:**
     - Task type: once (manual trigger)
     - TLS verify: skipped for both source and destination
-    - Target registry: registry.dev.huawei.com/flash_stor (can override)
+    - Target registry: registry.example.com/your-project (can override)
     - Execution: immediate (can disable with execute=false)
 
     **Usage Example:**
@@ -124,7 +124,7 @@ async def agent_import_images(
         "docker.io/library/nginx:latest",
         "docker.io/library/redis:alpine"
       ],
-      "target_registry": "registry.dev.huawei.com/flash_stor",
+      "target_registry": "registry.example.com/your-project",
       "execute": true
     }
     ```

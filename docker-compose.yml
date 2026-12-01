@@ -16,9 +16,23 @@ services:
       - DB_PATH=/app/data/sync.db
       - LOG_LEVEL=INFO
       - DEFAULT_RETRY_COUNT=3
+      # Total budget of a single sync attempt (read output + wait for process exit)
       - SYNC_TIMEOUT=3600
+      # Per-line inactivity timeout in seconds; 0 = disabled (default).
+      # A slow registry link legitimately stays silent for a long time while
+      # transferring a large layer, so inactivity kill is off by default.
+      - SYNC_INACTIVITY_TIMEOUT=0
       - TZ=Asia/Shanghai
       - REGISTRY_AUTH_FILE=/etc/skopeo/auth.json
+      # skopeo global --debug (verbose; enable only while diagnosing)
+      - SKOPEO_DEBUG=0
+      # 多网卡出口：按 registry 指定 skopeo 代理（skopeo 1.14+，留空禁用）
+      # - SKOPEO_SRC_PROXY=http://proxy.internal:8080
+      # - SKOPEO_DEST_PROXY=
+    # 域名固定 IP（写入容器 /etc/hosts；CDN 域名 IP 会轮换，固定前确认入口稳定）
+    # extra_hosts:
+    #   - "quay.io:10.x.x.x"
+    #   - "registry.example.com:10.x.x.y"
       # Webhook for notifications (optional)
       - WEBHOOK_URL=
       # Proxy for registry access (uncomment if needed)

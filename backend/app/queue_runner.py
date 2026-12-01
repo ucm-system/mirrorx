@@ -7,10 +7,10 @@ so the asyncio.Semaphore works correctly across both manual runs and queued runs
 Flow:
   1. User creates/runs task → last_status = 'queued' (DB write only)
   2. Queue runner polls every 5 seconds
-  3. Finds queued tasks, checks available slots
+  3. Finds queued, active tasks, checks available slots
   4. Updates last_status to 'running' BEFORE dispatch (prevents duplicate dispatch)
   5. Starts execute_sync() for up to available slots
-  6. On completion, execute_sync updates last_status to success/failed
+  6. On completion, execute_sync updates last_status to success/failed/cancelled
   7. Queue runner picks up next queued task on next poll
 
 Service restart:
@@ -58,9 +58,12 @@ async def _poll_and_dispatch():
     """
     db = SessionLocal()
     try:
-        # Find tasks with last_status='queued', ordered by creation time
+        # Find tasks with last_status='queued', ordered by creation time.
+        # Only active tasks are dispatched - a task paused/removed while
+        # queued must not start.
         queued_tasks = db.query(SyncTask).filter(
-            SyncTask.last_status == "queued"
+            SyncTask.last_status == "queued",
+            SyncTask.status == "active",
         ).order_by(SyncTask.created_at.asc()).all()
 
         if not queued_tasks:
@@ -88,8 +91,15 @@ async def _poll_and_dispatch():
 
         # Now dispatch — these tasks are already 'running' in DB
         for task in to_start:
-            logger.info("Queue runner: dispatching task %d (%s -> %s)", task.id, task.source_image, task.target_image)
-            asyncio.create_task(execute_sync(task.id, force=True, pre_started=True))
+            if task.task_type == "repo":
+                from app.features.sync.repo_sync import run_repo_sync
+                from app.execution import is_force_full_requested
+                force = is_force_full_requested(task.id)
+                logger.info("Queue runner: dispatching repo sync task %d (%s, force_full=%s)", task.id, task.source_repo, force)
+                asyncio.create_task(run_repo_sync(task.id, force_full=force))
+            else:
+                logger.info("Queue runner: dispatching task %d (%s -> %s)", task.id, task.source_image, task.target_image)
+                asyncio.create_task(execute_sync(task.id, force=True, pre_started=True))
 
         remaining = len(queued_tasks) - available
         if remaining > 0:

@@ -224,7 +224,10 @@ class TestEdgeCases:
 
     def test_create_task_missing_required_fields(self, client):
         resp = client.post("/api/tasks", json={})
-        assert resp.status_code == 422  # Validation error
+        # Empty body defaults to a scheduled task, which fails cron
+        # validation first (400 with the unified error format).
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "INVALID_CRON"
 
     def test_update_task_empty_body(self, client, sample_task_payload):
         task = client.post("/api/tasks", json=sample_task_payload).json()

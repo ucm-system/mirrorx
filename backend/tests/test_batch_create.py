@@ -105,21 +105,3 @@ class TestBatchCreate:
         assert data["total_requested"] == 100
         assert data["total_created"] == 100
         assert data["total_failed"] == 0
-
-    def test_batch_create_large_batch(self, client):
-        """Batch create a large number of tasks (stress test)."""
-        # Create 100 one-time tasks
-        tasks = [
-            {
-                "source_image": f"docker.io/library/img{i}:latest",
-                "target_image": f"registry.example.com/img{i}:latest",
-                "task_type": "once",
-            }
-            for i in range(100)
-        ]
-        resp = client.post("/api/tasks/batch", json={"tasks": tasks})
-        assert resp.status_code == 201
-        data = resp.json()
-        assert data["total_requested"] == 100
-        assert data["total_created"] == 100
-        assert data["total_failed"] == 0

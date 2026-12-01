@@ -6,7 +6,6 @@ from typing import Optional
 
 from pydantic import BaseModel, Field, field_serializer
 
-
 # ── Enums ──────────────────────────────────────────────────────
 
 class TaskStatus(str, Enum):
@@ -18,6 +17,7 @@ class TaskStatus(str, Enum):
 class TaskType(str, Enum):
     SCHEDULED = "scheduled"
     ONCE = "once"
+    REPO = "repo"
 
 
 class LogStatus(str, Enum):
@@ -28,15 +28,30 @@ class LogStatus(str, Enum):
 
 # ── Task Schemas ──────────────────────────────────────────────
 
+class ChildrenStats(BaseModel):
+    """Aggregated child task counts for a repo-sync parent."""
+    queued: int = 0
+    running: int = 0
+    success: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    total: int = 0
+
+
 class TaskCreate(BaseModel):
     """Schema for creating a new sync task."""
-    source_image: str = Field(..., min_length=1, description="Source image reference")
-    target_image: str = Field(..., min_length=1, description="Target image reference")
+    source_image: Optional[str] = Field(None, min_length=1, description="Source image reference")
+    target_image: Optional[str] = Field(None, min_length=1, description="Target image reference")
     schedule: Optional[str] = Field("", description="Cron expression (empty for one-time tasks)")
     task_type: Optional[TaskType] = Field(TaskType.SCHEDULED)
     status: Optional[TaskStatus] = Field(TaskStatus.ACTIVE)
     src_tls_verify: Optional[bool] = Field(True, description="Verify TLS for source registry")
     dest_tls_verify: Optional[bool] = Field(True, description="Verify TLS for target registry")
+    # Repo-sync fields (required when task_type='repo')
+    source_repo: Optional[str] = Field(None, description="Source repo, e.g. quay.io/ascend or quay.io/ascend/vllm-ascend")
+    target_repo: Optional[str] = Field(None, description="Target repo prefix, e.g. registry.example.com/ascend")
+    repo_scope: Optional[str] = Field(None, description="image (all tags of one image) or namespace (all repos under it)")
+    tag_filter: Optional[str] = Field(None, description="Optional regex to filter tags")
 
 
 class TaskUpdate(BaseModel):
@@ -48,13 +63,17 @@ class TaskUpdate(BaseModel):
     status: Optional[TaskStatus] = Field(None)
     src_tls_verify: Optional[bool] = None
     dest_tls_verify: Optional[bool] = None
+    source_repo: Optional[str] = Field(None)
+    target_repo: Optional[str] = Field(None)
+    repo_scope: Optional[str] = Field(None)
+    tag_filter: Optional[str] = Field(None)
 
 
 class TaskResponse(BaseModel):
     """Schema returned for task queries."""
     id: int
-    source_image: str
-    target_image: str
+    source_image: str = ""
+    target_image: str = ""
     schedule: Optional[str] = ""
     task_type: str = "scheduled"
     status: str
@@ -62,6 +81,12 @@ class TaskResponse(BaseModel):
     dest_tls_verify: bool = True
     last_run_time: Optional[datetime] = None
     last_status: Optional[str] = ""
+    source_repo: Optional[str] = None
+    target_repo: Optional[str] = None
+    repo_scope: Optional[str] = None
+    tag_filter: Optional[str] = None
+    parent_id: Optional[int] = None
+    children_stats: Optional[ChildrenStats] = None
     created_at: datetime
     updated_at: datetime
 
@@ -122,6 +147,25 @@ class BatchTaskResponse(BaseModel):
     total_requested: int
     total_created: int
     total_failed: int
+
+
+class BatchActionRequest(BaseModel):
+    """Schema for batch actions (delete/cancel) on multiple tasks."""
+    ids: list[int] = Field(..., min_length=1, max_length=500, description="Task IDs to act on")
+
+
+class BatchActionResult(BaseModel):
+    id: int
+    success: bool
+    error: Optional[str] = None
+
+
+class BatchActionResponse(BaseModel):
+    """Schema returned for batch action operations."""
+    total: int
+    succeeded: int
+    failed: int
+    results: list[BatchActionResult]
 
 
 # ── Pagination ────────────────────────────────────────────────

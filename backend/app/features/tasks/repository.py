@@ -4,9 +4,12 @@ Handles all database CRUD operations for SyncTask and SyncLog.
 No business logic - only data access.
 """
 
+from __future__ import annotations
+
 import logging
 from typing import Optional, List, Tuple
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import SyncLog, SyncTask
@@ -33,16 +36,32 @@ class TaskRepository:
         last_status: Optional[str] = None,
         task_type: Optional[str] = None,
         search: Optional[str] = None,
+        parent_id: Optional[int] = None,
     ) -> Tuple[List[SyncTask], int]:
-        """List tasks with pagination and filtering."""
+        """List tasks with pagination and filtering.
+
+        By default only top-level tasks (parent_id IS NULL) are returned -
+        child tasks produced by repo-sync expansions are not mixed into the
+        main list. Pass parent_id to list a parent's children.
+        """
         query = self.db.query(SyncTask)
 
+        if parent_id is not None:
+            query = query.filter(SyncTask.parent_id == parent_id)
+        else:
+            query = query.filter(SyncTask.parent_id.is_(None))
         if status:
             query = query.filter(SyncTask.status == status)
         if last_status:
             query = query.filter(SyncTask.last_status == last_status)
         if task_type:
-            query = query.filter(SyncTask.task_type == task_type)
+            # Support comma-separated values (e.g. "scheduled,repo") so the
+            # "定时任务" filter can include repo-sync tasks.
+            types = [t.strip() for t in task_type.split(",") if t.strip()]
+            if len(types) == 1:
+                query = query.filter(SyncTask.task_type == types[0])
+            else:
+                query = query.filter(SyncTask.task_type.in_(types))
         if search:
             pattern = f"%{search}%"
             query = query.filter(
@@ -53,17 +72,76 @@ class TaskRepository:
         items = query.order_by(SyncTask.created_at.desc()).offset(skip).limit(limit).all()
         return items, total
 
+    def get_children_counts(self, parent_ids: list[int]) -> dict[int, dict]:
+        """Aggregate child task counts per parent, grouped by last_status.
+
+        Returns {parent_id: {queued, running, success, failed, total}}.
+        Used to show progress on repo-sync parent rows without N+1 queries.
+        """
+        if not parent_ids:
+            return {}
+        from sqlalchemy import func
+
+        rows = self.db.query(
+            SyncTask.parent_id,
+            SyncTask.last_status,
+            func.count(SyncTask.id),
+        ).filter(
+            SyncTask.parent_id.in_(parent_ids),
+        ).group_by(SyncTask.parent_id, SyncTask.last_status).all()
+
+        result: dict[int, dict] = {}
+        for pid, status, count in rows:
+            bucket = result.setdefault(pid, {"queued": 0, "running": 0, "success": 0, "failed": 0, "cancelled": 0, "total": 0})
+            key = (status or "").lower()
+            if key in bucket:
+                bucket[key] = count
+            bucket["total"] += count
+        return result
+
+    def running_child_ids(self, parent_id: int) -> list[int]:
+        """IDs of currently-running children (at most MAX_CONCURRENT, for cancel-and-wait)."""
+        return [r[0] for r in self.db.query(SyncTask.id).filter(
+            SyncTask.parent_id == parent_id,
+            SyncTask.last_status == "running",
+        ).all()]
+
+    def cancel_queued_children(self, parent_id: int) -> int:
+        """Bulk-cancel queued children in one UPDATE. Returns affected count."""
+        count = self.db.query(SyncTask).filter(
+            SyncTask.parent_id == parent_id,
+            SyncTask.last_status == "queued",
+        ).update({"last_status": "cancelled"}, synchronize_session=False)
+        self.db.commit()
+        return count
+
+    def delete_children(self, parent_id: int) -> int:
+        """Batch-delete all children of a parent and their logs (bulk SQL)."""
+        child_ids = select(SyncTask.id).where(SyncTask.parent_id == parent_id)
+        self.db.query(SyncLog).filter(
+            SyncLog.task_id.in_(child_ids)
+        ).delete(synchronize_session=False)
+        count = self.db.query(SyncTask).filter(
+            SyncTask.parent_id == parent_id
+        ).delete(synchronize_session=False)
+        self.db.commit()
+        return count
+
     def create(self, data: TaskCreate) -> SyncTask:
         """Create a new task."""
         task_type = data.task_type.value if data.task_type else "scheduled"
         task = SyncTask(
-            source_image=data.source_image,
-            target_image=data.target_image,
+            source_image=data.source_image or "",
+            target_image=data.target_image or "",
             schedule=data.schedule or "",
             task_type=task_type,
             status=data.status.value if data.status else "active",
             src_tls_verify=data.src_tls_verify if data.src_tls_verify is not None else True,
             dest_tls_verify=data.dest_tls_verify if data.dest_tls_verify is not None else True,
+            source_repo=data.source_repo,
+            target_repo=data.target_repo,
+            repo_scope=data.repo_scope or ("image" if task_type == "repo" else None),
+            tag_filter=data.tag_filter,
         )
         self.db.add(task)
         self.db.commit()
@@ -125,32 +203,40 @@ class TaskRepository:
     def get_stats(self) -> dict:
         """Get global task statistics.
 
-        Returns:
-            Dictionary with total, active, paused, completed counts
-            and success/failed/running counts based on last_status
+        Top-level tasks only (parent_id IS NULL) are counted in the main
+        stats - child tasks produced by repo-sync would inflate the totals.
+        Children are reported separately as 'children_total'.
         """
         from sqlalchemy import func
 
-        # Total count
-        total = self.db.query(func.count(SyncTask.id)).scalar()
+        parent_filter = SyncTask.parent_id.is_(None)
 
-        # Status counts
+        # Total count (top-level only)
+        total = self.db.query(func.count(SyncTask.id)).filter(parent_filter).scalar()
+
+        # Status counts (top-level)
         status_counts = self.db.query(
             SyncTask.status,
             func.count(SyncTask.id)
-        ).group_by(SyncTask.status).all()
+        ).filter(parent_filter).group_by(SyncTask.status).all()
 
         status_dict = {s: c for s, c in status_counts}
 
-        # Last execution status counts
+        # Last execution status counts (top-level)
         last_status_counts = self.db.query(
             SyncTask.last_status,
             func.count(SyncTask.id)
         ).filter(
-            SyncTask.last_status.isnot(None)
+            parent_filter,
+            SyncTask.last_status.isnot(None),
         ).group_by(SyncTask.last_status).all()
 
         last_status_dict = {s: c for s, c in last_status_counts}
+
+        # Children (repo-sync expansion results), reported separately
+        children_total = self.db.query(func.count(SyncTask.id)).filter(
+            SyncTask.parent_id.isnot(None)
+        ).scalar()
 
         return {
             "total": total or 0,
@@ -161,4 +247,5 @@ class TaskRepository:
             "success": last_status_dict.get("success", 0),
             "failed": last_status_dict.get("failed", 0),
             "running": last_status_dict.get("running", 0),
+            "children_total": children_total or 0,
         }

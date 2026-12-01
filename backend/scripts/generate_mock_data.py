@@ -69,7 +69,7 @@ TAGS = [
 ]
 
 # Target registry
-TARGET_REGISTRY = "registry.dev.huawei.com/flash_stor"
+TARGET_REGISTRY = "registry.example.com/your-project"
 
 
 def random_date(days_back=30):

@@ -1,13 +1,11 @@
 """APScheduler-based task scheduler.
 
-Manages cron-scheduled sync jobs using execution.execute_sync() as the
-shared sync logic. APScheduler's BackgroundScheduler runs in a daemon thread,
-so we submit coroutines to FastAPI's main event loop via run_coroutine_threadsafe().
-This ensures asyncio.Semaphore in execute_sync() works correctly — all coroutines
-share the same event loop.
+Manages cron-scheduled sync jobs. On each cron fire, the task is simply
+enqueued (last_status='queued') in the database; the queue runner picks it
+up and executes it through the shared execute_sync() logic, respecting the
+same FIFO order and 3-slot concurrency limit as manually queued tasks.
 """
 
-import asyncio
 import logging
 
 from zoneinfo import ZoneInfo
@@ -25,16 +23,6 @@ logger = logging.getLogger(__name__)
 ASIA_SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 scheduler = BackgroundScheduler(daemon=True, timezone=ASIA_SHANGHAI)
-
-# Reference to FastAPI's main event loop (set during lifespan startup)
-_main_loop: asyncio.AbstractEventLoop | None = None
-
-
-def set_main_loop(loop: asyncio.AbstractEventLoop) -> None:
-    """Store the main event loop reference for run_coroutine_threadsafe."""
-    global _main_loop
-    _main_loop = loop
-    logger.info("Scheduler: main event loop reference stored")
 
 
 def _validate_cron(cron_expr: str) -> bool:
@@ -58,24 +46,31 @@ def get_cron_description(cron_expr: str) -> str:
 
 
 def _sync_and_log_wrapper(task_id: int) -> None:
-    """Submit execute_sync to the main event loop from APScheduler's daemon thread.
+    """Enqueue a cron-fired task for execution by the queue runner.
 
-    Uses run_coroutine_threadsafe() instead of asyncio.run() to ensure the
-    coroutine runs in FastAPI's main loop — the same loop where the
-    asyncio.Semaphore was created. asyncio.run() creates a separate loop
-    and would cause RuntimeError: "Task got Future attached to a different loop".
+    Pure DB write: sets last_status='queued' so the queue runner dispatches
+    the task on its next poll. This keeps a single execution path (and a
+    single FIFO order) for scheduled and manually queued tasks alike.
     """
-    if _main_loop is None:
-        logger.error("Scheduler: main loop not set, cannot dispatch task %d", task_id)
-        return
-
-    from app.execution import execute_sync
-    future = asyncio.run_coroutine_threadsafe(execute_sync(task_id), _main_loop)
-    # Block until the sync completes (APScheduler expects synchronous callback)
+    db = SessionLocal()
     try:
-        future.result(timeout=7200)  # 2-hour timeout, matches SYNC_TIMEOUT
-    except Exception as exc:
-        logger.exception("Scheduler: task %d execution failed: %s", task_id, exc)
+        task = db.get(SyncTask, task_id)
+        if not task:
+            logger.warning("Scheduler: task %d not found, skipping", task_id)
+            return
+        if task.status != "active":
+            logger.info("Scheduler: task %d is %s, skipping enqueue", task_id, task.status)
+            return
+        if task.last_status in ("running", "queued"):
+            logger.info("Scheduler: task %d already %s, skipping enqueue", task_id, task.last_status)
+            return
+        task.last_status = "queued"
+        db.commit()
+        logger.info("Scheduler: task %d queued for execution", task_id)
+    except Exception:
+        logger.exception("Scheduler: failed to enqueue task %d", task_id)
+    finally:
+        db.close()
 
 
 # ── Scheduler management ──────────────────────────────────────
@@ -102,7 +97,9 @@ def restore_jobs() -> None:
     try:
         tasks = db.query(SyncTask).filter(
             SyncTask.status == "active",
-            SyncTask.task_type == "scheduled",
+            SyncTask.task_type.in_(["scheduled", "repo"]),
+            SyncTask.schedule.isnot(None),
+            SyncTask.schedule != "",
         ).all()
         for task in tasks:
             _add_job_to_scheduler(task.id, task.schedule)

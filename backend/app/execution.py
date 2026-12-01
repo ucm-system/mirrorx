@@ -9,6 +9,7 @@ by the queue runner when slots become available.
 """
 
 import asyncio
+import concurrent.futures
 import logging
 import threading
 from collections import deque
@@ -40,6 +41,16 @@ def get_running_count() -> int:
         return len(_running_tasks)
 
 
+def get_queued_count() -> int:
+    """Return the number of queued tasks waiting for execution slot."""
+    db = SessionLocal()
+    try:
+        count = db.query(SyncTask).filter(SyncTask.last_status == "queued").count()
+        return count
+    finally:
+        db.close()
+
+
 def get_running_tasks() -> list[int]:
     """Return list of currently running task IDs."""
     with _running_tasks_lock:
@@ -49,6 +60,112 @@ def get_running_tasks() -> list[int]:
 def can_start_sync() -> bool:
     """Check if we can start a new sync (under concurrency limit)."""
     return get_running_count() < MAX_CONCURRENT_SYNCS
+
+
+# ── Active Execution Registry & Cancel Support ─────────────────
+
+# Map task_id -> asyncio.Task for ongoing execute_sync calls.
+_active_executions: dict[int, asyncio.Task] = {}
+# Task ids that received an explicit user cancellation request.
+_cancel_requests: set[int] = set()
+# Task ids whose next repo-sync run should ignore the target diff.
+_force_full_requests: set[int] = set()
+_state_lock = threading.Lock()
+
+
+def _is_cancel_requested(task_id: int) -> bool:
+    with _state_lock:
+        return task_id in _cancel_requests
+
+
+def get_active_task(task_id: int) -> asyncio.Task | None:
+    """Return the running asyncio.Task for a task_id, or None if not running."""
+    with _state_lock:
+        return _active_executions.get(task_id)
+
+
+def request_force_full(task_id: int) -> None:
+    """Mark the next repo-sync run to ignore the target diff (full re-sync)."""
+    with _state_lock:
+        _force_full_requests.add(task_id)
+
+
+def is_force_full_requested(task_id: int) -> bool:
+    with _state_lock:
+        return task_id in _force_full_requests
+
+
+def register_execution(task_id: int) -> None:
+    """Register the current asyncio task so it can be cancelled via the API.
+
+    Used by execute_sync and by the repo-sync producer, so that
+    cancel_sync()/cancel_and_wait() work for both kinds of work.
+    """
+    with _state_lock:
+        _active_executions[task_id] = asyncio.current_task()
+
+
+def unregister_execution(task_id: int) -> None:
+    """Remove the execution from the registry and clear any cancel/force-full request."""
+    with _state_lock:
+        _active_executions.pop(task_id, None)
+        _cancel_requests.discard(task_id)
+        _force_full_requests.discard(task_id)
+
+
+def request_cancel(task_id: int) -> None:
+    """Record a user cancellation request (thread-safe, any thread)."""
+    with _state_lock:
+        _cancel_requests.add(task_id)
+
+
+async def _await_task_ended(task: asyncio.Task) -> None:
+    """Await a cancelled task without swallowing the outcome for the caller."""
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        pass
+
+
+async def cancel_sync(task_id: int, timeout: float = 10.0) -> bool:
+    """Cancel an ongoing execution from within the event loop and wait for it.
+
+    Returns True when the execution stopped (or was not running),
+    False when it did not stop within the timeout.
+    """
+    request_cancel(task_id)
+    task = get_active_task(task_id)
+    if task is None:
+        return True
+    task.cancel()
+    try:
+        await asyncio.wait_for(_await_task_ended(task), timeout)
+    except asyncio.TimeoutError:
+        logger.error("Task %d did not stop within %.1fs after cancel", task_id, timeout)
+        return False
+    return True
+
+
+def cancel_and_wait(task_id: int, timeout: float = 10.0) -> bool:
+    """Thread-safe cancel usable from sync API handlers (threadpool threads).
+
+    Cancels the ongoing execute_sync task and blocks until it finishes.
+    Returns True when the execution stopped, False on timeout.
+    """
+    request_cancel(task_id)
+    task = get_active_task(task_id)
+    if task is None:
+        return True
+    task.cancel()
+    loop = task.get_loop()
+    if loop.is_running():
+        future = asyncio.run_coroutine_threadsafe(_await_task_ended(task), loop)
+        try:
+            future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            logger.error("Task %d did not stop within %.1fs after cancel", task_id, timeout)
+            return False
+    return True
 
 
 # ── Stream Buffers for Real-time Logs ─────────────────────────────
@@ -81,14 +198,9 @@ def clear_stream_buffer(task_id: int) -> None:
 async def execute_sync(task_id: int, on_output=None, force: bool = False, pre_started: bool = False) -> None:
     """Execute a single sync operation with concurrency control.
 
-    1. Acquire execution slot (wait if max concurrent reached)
-    2. Check if task is already running (prevent double execution)
-    3. Load task from DB
-    4. Call sync_image() with optional real-time output callback
-    5. Update task metadata (last_run_time, last_status)
-    6. Create SyncLog entry
-    7. Send webhook on failure
-    8. Release execution slot
+    Registers the execution in the active registry so it can be cancelled
+    via the API (cancel_sync / cancel_and_wait), then delegates to
+    _execute_locked which holds the concurrency semaphore.
 
     Args:
         task_id: ID of the SyncTask to execute
@@ -103,6 +215,32 @@ async def execute_sync(task_id: int, on_output=None, force: bool = False, pre_st
         task_id, get_running_count()
     )
 
+    # Register the asyncio task so it can be cancelled via the API.
+    register_execution(task_id)
+    try:
+        try:
+            await _execute_locked(task_id, on_output, force, pre_started)
+        except asyncio.CancelledError:
+            # Cancelled either while waiting for a slot or inside _execute_locked.
+            # Distinguish a user cancel from a service shutdown and persist the
+            # final state so the task does not stay stuck as 'running'.
+            cancelled = _is_cancel_requested(task_id)
+            status = "cancelled" if cancelled else "failed"
+            error = "Task cancelled by user" if cancelled else "Task cancelled (service shutdown)"
+            logger.warning("Task %d cancelled (requested=%s)", task_id, cancelled)
+            _persist_task_state(task_id, status, error)
+            raise
+    finally:
+        unregister_execution(task_id)
+
+
+async def _execute_locked(task_id: int, on_output=None, force: bool = False, pre_started: bool = False) -> None:
+    """Run the sync body while holding the concurrency semaphore.
+
+    Split out from execute_sync() so the semaphore-holding section can be
+    wrapped with the execution registry (cancellation support) and a
+    cancellation handler that persists the task's final state.
+    """
     async with _sync_semaphore:
         # ── Check for double execution ────────────────────────────
         with _running_tasks_lock:
@@ -204,50 +342,20 @@ async def execute_sync(task_id: int, on_output=None, force: bool = False, pre_st
         except asyncio.CancelledError:
             # CancelledError is BaseException subclass (Python 3.9+),
             # not caught by `except Exception`. Must handle explicitly.
-            logger.warning("Task %d sync was cancelled (service shutdown)", task_id)
-            # Try to update task/log status using a fresh DB session
+            cancelled = _is_cancel_requested(task_id)
+            status = "cancelled" if cancelled else "failed"
+            error = "Task cancelled by user" if cancelled else "Task cancelled (service shutdown)"
+            logger.warning("Task %d sync was cancelled (requested=%s)", task_id, cancelled)
+            # Persist final state using a fresh DB session
             # (original session may be in a bad state)
-            recovery_db = SessionLocal()
-            try:
-                recovery_task = recovery_db.get(SyncTask, task_id)
-                if recovery_task:
-                    recovery_task.last_status = "failed"
-                    recovery_db.commit()
-                if 'running_log' in locals() and running_log.id:
-                    recovery_log = recovery_db.get(SyncLog, running_log.id)
-                    if recovery_log:
-                        recovery_log.status = "failed"
-                        recovery_log.finished_at = datetime.now(timezone.utc)
-                        recovery_log.error = "Task cancelled (service shutdown)"
-                        recovery_db.commit()
-            except Exception:
-                logger.exception("Recovery DB update failed for cancelled task %d", task_id)
-            finally:
-                recovery_db.close()
+            _persist_task_state(task_id, status, error)
             # Re-raise CancelledError so it propagates correctly
             raise
 
         except BaseException as exc:
             # Catch all remaining non-Exception base exceptions
             logger.exception("Unexpected error during sync of task %d: %s", task_id, exc)
-            # Use fresh DB session for recovery (original may be corrupted)
-            recovery_db = SessionLocal()
-            try:
-                recovery_task = recovery_db.get(SyncTask, task_id)
-                if recovery_task:
-                    recovery_task.last_status = "failed"
-                    recovery_db.commit()
-                if 'running_log' in locals() and running_log.id:
-                    recovery_log = recovery_db.get(SyncLog, running_log.id)
-                    if recovery_log:
-                        recovery_log.status = "failed"
-                        recovery_log.finished_at = datetime.now(timezone.utc)
-                        recovery_log.error = str(exc)
-                        recovery_db.commit()
-            except Exception:
-                logger.exception("Recovery DB update failed for task %d", task_id)
-            finally:
-                recovery_db.close()
+            _persist_task_state(task_id, "failed", str(exc))
         finally:
             # Always clean up resources
             clear_stream_buffer(task_id)
@@ -264,23 +372,53 @@ async def execute_sync(task_id: int, on_output=None, force: bool = False, pre_st
 
 
 def _revert_pre_started(task_id: int) -> None:
-    """Revert a pre_started task from 'running' back to 'failed' in DB.
+    """Revert a pre_started task from 'running' back to 'queued' in DB.
 
     Called when execute_sync returns early (duplicate check, task not found, etc.)
     and the queue runner had already set last_status='running' in DB.
     Without this revert, the task would stay stuck as 'running' forever.
+    Active tasks go back to 'queued' so the queue runner re-dispatches them;
+    paused/inactive tasks get an empty state since they must not be dispatched.
     """
     recovery_db = SessionLocal()
     try:
         recovery_task = recovery_db.get(SyncTask, task_id)
         if recovery_task and recovery_task.last_status == "running":
-            recovery_task.last_status = "failed"
+            recovery_task.last_status = "queued" if recovery_task.status == "active" else ""
             recovery_db.commit()
-            logger.info("Reverted pre_started task %d from 'running' to 'failed'", task_id)
+            logger.info("Reverted pre_started task %d to '%s'", task_id, recovery_task.last_status)
     except Exception:
         logger.exception("Failed to revert pre_started task %d", task_id)
     finally:
         recovery_db.close()
+
+
+def _persist_task_state(task_id: int, status: str, error: str) -> None:
+    """Persist a final task state using a fresh DB session (recovery paths).
+
+    Used when an execution is cancelled or crashes, after the original
+    session may be unusable. Idempotent - safe to call multiple times.
+    """
+    db = SessionLocal()
+    try:
+        task = db.get(SyncTask, task_id)
+        if task:
+            task.last_status = status
+            db.commit()
+
+        running_log = db.query(SyncLog).filter(
+            SyncLog.task_id == task_id,
+            SyncLog.status == "running",
+        ).first()
+        if running_log:
+            running_log.status = status
+            running_log.finished_at = datetime.now(timezone.utc)
+            running_log.error = error
+            db.commit()
+    except Exception:
+        logger.exception("Failed to persist final state for task %d", task_id)
+    finally:
+        db.close()
 
 
 async def _send_webhook(task: SyncTask, log: SyncLog) -> None:

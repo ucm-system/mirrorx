@@ -1,11 +1,46 @@
-/** Typed API client for MirrorX backend. */
+/** Typed API client for the MirrorX backend. */
 
-import type { SyncTask, SyncLog, PaginatedTasks, ActionResponse, HealthResponse, CronDescribeResponse, TaskCreate, TaskUpdate } from '@/types';
+import type {
+  ActionResponse,
+  BatchActionResponse,
+  BatchCreateResponse,
+  CronDescribeResponse,
+  HealthResponse,
+  ListTasksParams,
+  PaginatedTasks,
+  StatsResponse,
+  SyncLog,
+  SyncTask,
+  TaskCreate,
+  TaskUpdate,
+} from '@/types';
 
 const BASE_URL = import.meta.env.VITE_API_URL || '/api';
 const TIMEOUT_MS = 30000;
 
 // ── Request Helper ─────────────────────────────────────────────
+
+/** FastAPI error payloads carry a `detail` field (string or validation array). */
+function extractDetail(body: unknown): unknown {
+  if (body !== null && typeof body === 'object' && 'detail' in body) {
+    return (body as { detail: unknown }).detail;
+  }
+  return body;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: unknown;
+
+  constructor(status: number, detail: unknown, message?: string) {
+    const fallback =
+      typeof detail === 'string' && detail ? detail : `HTTP ${status}`;
+    super(message ?? fallback);
+    this.name = 'ApiError';
+    this.status = status;
+    this.detail = detail;
+  }
+}
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const url = `${BASE_URL}${path}`;
@@ -20,37 +55,22 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     });
 
     if (!res.ok) {
-      const body = await res.json().catch(() => null);
-      throw new ApiError(res.status, body);
+      const body: unknown = await res.json().catch(() => null);
+      throw new ApiError(res.status, extractDetail(body));
     }
 
     const text = await res.text();
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    return text ? JSON.parse(text) : (null as unknown as T);
+    return text ? (JSON.parse(text) as T) : (null as unknown as T);
   } catch (err) {
     if (err instanceof ApiError) {
       throw err;
     }
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new ApiError(408, { error: { code: 'TIMEOUT', message: 'Request timed out' } });
+      throw new ApiError(408, 'Request timed out');
     }
-    throw new ApiError(0, { error: { code: 'NETWORK_ERROR', message: 'Cannot connect to server' } });
+    throw new ApiError(0, 'Cannot connect to server');
   } finally {
     clearTimeout(timeoutId);
-  }
-}
-
-// ── API Error ─────────────────────────────────────────────────
-
-export class ApiError extends Error {
-  status: number;
-  body: { error: { code: string; message: string; details?: Record<string, unknown> } } | null;
-
-  constructor(status: number, body: { error: { code: string; message: string } } | null) {
-    super(body?.error?.message || `API error ${status}`);
-    this.name = 'ApiError';
-    this.status = status;
-    this.body = body;
   }
 }
 
@@ -58,21 +78,32 @@ export class ApiError extends Error {
 
 export const apiClient = {
   // ── Tasks ─────────────────────────────────────────────────────
-  listTasks: (params: Record<string, string | undefined> = {}): Promise<PaginatedTasks> => {
-    const filteredParams: Record<string, string> = {};
-    for (const [key, value] of Object.entries(params)) {
-      if (value !== undefined && value !== '') {
-        filteredParams[key] = value;
-      }
+  listTasks: (params: ListTasksParams = {}): Promise<PaginatedTasks> => {
+    const search = new URLSearchParams();
+    if (params.skip !== undefined) search.set('skip', String(params.skip));
+    if (params.limit !== undefined) search.set('limit', String(params.limit));
+    if (params.search) search.set('search', params.search);
+    if (params.last_status) search.set('last_status', params.last_status);
+    if (params.task_type) search.set('task_type', params.task_type);
+    if (params.parent_id !== undefined) {
+      search.set('parent_id', String(params.parent_id));
     }
-    const qs = new URLSearchParams(filteredParams).toString();
-    return request(`/tasks${qs ? '?' + qs : ''}`);
+    const qs = search.toString();
+    return request(`/tasks${qs ? `?${qs}` : ''}`);
   },
 
   getTask: (id: number): Promise<SyncTask> => request(`/tasks/${id}`),
 
+  getStats: (): Promise<StatsResponse> => request('/tasks/stats'),
+
   createTask: (data: TaskCreate): Promise<SyncTask> =>
     request('/tasks', { method: 'POST', body: JSON.stringify(data) }),
+
+  batchCreateTasks: (tasks: TaskCreate[]): Promise<BatchCreateResponse> =>
+    request('/tasks/batch', {
+      method: 'POST',
+      body: JSON.stringify({ tasks }),
+    }),
 
   updateTask: (id: number, data: TaskUpdate): Promise<SyncTask> =>
     request(`/tasks/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
@@ -81,17 +112,40 @@ export const apiClient = {
     request(`/tasks/${id}`, { method: 'DELETE' }),
 
   // ── Actions ───────────────────────────────────────────────────
-  runTask: (id: number): Promise<ActionResponse> =>
-    request(`/tasks/${id}/run`, { method: 'POST' }),
+  runTask: (id: number, opts: { forceFull?: boolean } = {}): Promise<ActionResponse> =>
+    request(`/tasks/${id}/run?force_full=${opts.forceFull ? 'true' : 'false'}`, {
+      method: 'POST',
+    }),
+
+  cancelTask: (id: number): Promise<ActionResponse> =>
+    request(`/tasks/${id}/cancel`, { method: 'POST' }),
+
+  batchRun: (): Promise<ActionResponse> =>
+    request('/tasks/batch-run', { method: 'POST' }),
+
+  batchDelete: (ids: number[]): Promise<BatchActionResponse> =>
+    request('/tasks/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+
+  batchCancel: (ids: number[]): Promise<BatchActionResponse> =>
+    request('/tasks/batch-cancel', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+
+  cancelAllChildren: (id: number): Promise<ActionResponse> =>
+    request(`/tasks/${id}/children/cancel`, { method: 'POST' }),
+
+  deleteAllChildren: (id: number): Promise<ActionResponse> =>
+    request(`/tasks/${id}/children/delete`, { method: 'POST' }),
 
   pauseTask: (id: number): Promise<ActionResponse> =>
     request(`/tasks/${id}/pause`, { method: 'POST' }),
 
   resumeTask: (id: number): Promise<ActionResponse> =>
     request(`/tasks/${id}/resume`, { method: 'POST' }),
-
-  batchRun: (): Promise<ActionResponse> =>
-    request('/tasks/batch-run', { method: 'POST' }),
 
   // ── Logs ──────────────────────────────────────────────────────
   getLogs: (id: number, limit = 50): Promise<SyncLog[]> =>

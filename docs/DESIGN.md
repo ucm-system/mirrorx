@@ -838,12 +838,17 @@ erDiagram
 | `source_image` | VARCHAR(500) | 源镜像引用 | - |
 | `target_image` | VARCHAR(500) | 目标镜像引用 | - |
 | `schedule` | VARCHAR(100) | Cron 表达式（once 类型为空） | - |
-| `task_type` | VARCHAR(20) | scheduled / once | IDX |
+| `task_type` | VARCHAR(20) | scheduled / once / repo | IDX |
 | `status` | VARCHAR(20) | active / paused / completed | IDX |
 | `src_tls_verify` | BOOLEAN | 源 Registry TLS 验证 | - |
 | `dest_tls_verify` | BOOLEAN | 目标 Registry TLS 验证 | - |
 | `last_run_time` | DATETIME | 最后执行时间 | - |
-| `last_status` | VARCHAR(20) | success / failed / running | - |
+| `last_status` | VARCHAR(20) | success / failed / running / queued / cancelled | - |
+| `source_repo` | VARCHAR(500) | 仓库同步源（如 quay.io/ascend/vllm-ascend），repo 类型必填 | - |
+| `target_repo` | VARCHAR(500) | 仓库同步目标前缀，源相对路径会拼接其后，repo 类型必填 | - |
+| `repo_scope` | VARCHAR(20) | image（单镜像全部标签）/ namespace（命名空间下全部镜像） | - |
+| `tag_filter` | VARCHAR(200) | 可选正则，过滤标签 | - |
+| `parent_id` | INTEGER | 仓库同步任务展开出的子任务指向父任务 | IDX |
 | `created_at` | DATETIME | 创建时间 | - |
 | `updated_at` | DATETIME | 更新时间 | - |
 
@@ -872,18 +877,38 @@ classDiagram
     class TaskType {
         SCHEDULED
         ONCE
+        REPO
     }
     
     class LogStatus {
         RUNNING
         SUCCESS
         FAILED
+        CANCELLED
     }
     
     TaskStatus -- TaskType
     TaskType -- SyncTask
     LogStatus -- SyncLog
 ```
+
+### 7.4 仓库同步任务（task_type = repo）
+
+按 Cron 定时全量同步一个仓库（`quay.io/ascend/vllm-ascend` 的全部标签，或
+`quay.io/ascend` 命名空间下的全部镜像）。触发时由 producer
+（`app/features/sync/repo_sync.py`）执行：
+
+1. **防堆积门控**：若存在该父任务的在途子任务（queued/running）则跳过本次触发。
+2. **发现**（`app/features/sync/discovery.py`）：scope=image 用 `skopeo list-tags`；
+   scope=namespace 对 quay.io 用 Quay API v1，对其他 registry 用
+   Docker Registry v2 `/_catalog` + 前缀过滤。
+3. **增量对比**：对每个源仓库调用目标侧 `skopeo list-tags`，目标已存在的标签跳过。
+4. **展开**：为每个缺失标签创建一个 `once` 子任务（last_status='queued'、
+   parent_id=父任务），子任务流入排队器（3 并发、独立日志/重试/webhook/可取消）。
+
+父任务 `last_status` 表示最近一次展开的结果；子任务状态各自独立。
+队列运行器按 task_type 分派：repo → producer，其余 → execute_sync。
+支持 `GET /api/tasks?parent_id=N` 过滤查看子任务；删除父任务会级联取消/删除子任务。
 
 ---
 

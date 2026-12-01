@@ -1,10 +1,10 @@
 {
   "auths": {
-    "registry.dev.huawei.com": {
-      "auth": "YWRtaW46SGFyYm9yMTIzNDU="
+    "registry.example.com": {
+      "auth": "dXNlcm5hbWU6Y2hhbmdlLW1l"
     },
     "docker.io": {
-      "auth": "YWRtaW46SGFyYm9yMTIzNDU="
+      "auth": "dXNlcm5hbWU6Y2hhbmdlLW1l"
     }
   }
 }

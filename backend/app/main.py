@@ -54,6 +54,45 @@ def _check_rate_limit(client_id: str) -> bool:
         return True
 
 
+# ── Event Loop Watchdog ───────────────────────────────────────
+
+async def _watch_event_loop(interval: float = 1.0, lag_threshold: float = 2.0) -> None:
+    """Background watchdog that measures event loop scheduling lag.
+
+    Every `interval` seconds the task sleeps and measures how much longer the
+    sleep actually took. If the loop could not schedule the task back for
+    more than `lag_threshold` seconds, something blocked the loop (e.g. a
+    sync DB call, a blocking subprocess call or CPU-bound work) and a warning
+    with the observed lag is logged.
+
+    Deliberately lightweight: it never inspects stacks, it only measures
+    scheduling delay, so it is safe to keep running in production. It exists
+    to make regressions like "SSE held a threading.Lock across yield" (which
+    used to stall the loop and get the container killed by the liveness
+    probe) visible in the logs as they happen.
+    """
+    loop = asyncio.get_running_loop()
+    logger.info(
+        "Event loop watchdog started (interval=%.1fs, lag_threshold=%.1fs)",
+        interval, lag_threshold,
+    )
+    try:
+        while True:
+            expected = interval
+            start = loop.time()
+            await asyncio.sleep(expected)
+            lag = loop.time() - start - expected
+            if lag > lag_threshold:
+                logger.warning(
+                    "Event loop lag detected: %.2fs (threshold %.1fs) - "
+                    "a blocking call is likely stalling the loop",
+                    lag, lag_threshold,
+                )
+    except asyncio.CancelledError:
+        logger.info("Event loop watchdog stopped")
+        raise
+
+
 # ── Lifespan ──────────────────────────────────────────────────
 
 @asynccontextmanager
@@ -96,16 +135,34 @@ async def lifespan(app: FastAPI):
         db.close()
 
     logger.info("Starting scheduler...")
-    from app.scheduler import start_scheduler, set_main_loop
-    set_main_loop(asyncio.get_running_loop())
+    from app.scheduler import start_scheduler
     start_scheduler()
 
     # Start queue runner as asyncio background task (shares main event loop)
     from app.queue_runner import start_queue_runner
     start_queue_runner()
 
+    # Event loop watchdog: logs a warning when the loop stalls (diagnostics
+    # for anything that blocks the loop and would trip the liveness probe).
+    watchdog_task = asyncio.create_task(_watch_event_loop())
+
+    # Skopeo version probe (worker thread, cached): startup visibility plus
+    # the value behind GET /api/ready → checks.skopeo.version.
+    try:
+        from app.sync_engine import _get_skopeo_version
+        await _get_skopeo_version()
+    except Exception:
+        logger.warning("skopeo version probe failed", exc_info=True)
+
     logger.info("MirrorX started on %s:%d", settings.HOST, settings.PORT)
     yield
+
+    watchdog_task.cancel()
+    try:
+        await watchdog_task
+    except asyncio.CancelledError:
+        pass
+
     logger.info("Shutting down scheduler...")
     stop_scheduler()
     from app.queue_runner import stop_queue_runner as stop_qr
@@ -259,10 +316,14 @@ async def readiness_check():
     except Exception as exc:
         checks["scheduler"] = {"status": "failed", "error": str(exc)}
 
-    # Check skopeo
+    # Check skopeo (version probed once at startup; "unknown" before that)
     import shutil
+    from app.sync_engine import _skopeo_version_cache
     skopeo_path = shutil.which(settings.SKOPEO_PATH)
-    checks["skopeo"] = {"status": "ok" if skopeo_path else "not_found"}
+    checks["skopeo"] = {
+        "status": "ok" if skopeo_path else "not_found",
+        "version": _skopeo_version_cache or "unknown",
+    }
 
     # Determine overall status
     all_ok = all(
