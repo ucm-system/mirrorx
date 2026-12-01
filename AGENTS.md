@@ -9,7 +9,7 @@ MirrorX: container image sync system (skopeo) with cron scheduling, multi-task q
 cd backend
 pip install -r requirements.txt
 uvicorn app.main:app --reload        # dev server :8000
-pytest tests/ -v                     # 139 tests (in-memory SQLite, mocked skopeo/scheduler)
+pytest tests/ -v                     # 150 tests (in-memory SQLite, mocked skopeo/scheduler)
 alembic revision --autogenerate -m "desc" && alembic upgrade head   # migrations
 
 # Frontend
@@ -51,5 +51,5 @@ The frontend is fully TypeScript with Tailwind CSS v4 and shadcn/ui (radix-nova 
 ## Read before changing sensitive areas
 
 - `docs/DESIGN.md`, `docs/requirements.md` — product/architecture intent.
-- `CLAUDE.md` — useful overview but **partially stale** (predates the queue runner, `app/features/`, and the frontend TS/React Query migration); trust AGENTS.md and the code over it.
+- `docs/RELIABILITY.md` — reliability failure chains, timeout semantics, and network-tuning options.
 - `backend/app/queue_runner.py` and `backend/app/execution.py` docstrings — they document the queue protocol in detail.
