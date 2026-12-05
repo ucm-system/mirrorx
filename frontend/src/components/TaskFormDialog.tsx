@@ -1,6 +1,6 @@
 /** Create / edit task dialog (single image, repo sync, batch import). */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { CheckIcon } from 'lucide-react';
 
@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -29,13 +30,15 @@ import { Textarea } from '@/components/ui/textarea';
 import {
   useBatchCreateTasks,
   useCreateTask,
+  useHealth,
   useUpdateTask,
 } from '@/hooks/useTasks';
 import { cn } from '@/lib/utils';
 import type { SyncTask, TaskCreate, TaskType } from '@/types';
 
 // 默认目标 registry 前缀
-const DEFAULT_TARGET_REGISTRY = 'registry.example.com/your-project';
+// 兜底默认值；运行时以后端 /api/health 的 default_target_registry 为准（DEFAULT_TARGET_REGISTRY 环境变量）
+const DEFAULT_TARGET_REGISTRY_FALLBACK = 'registry.dev.huawei.com/flash_stor';
 
 interface FormState {
   source_image: string;
@@ -77,10 +80,10 @@ function extractImageName(sourceImage: string): string {
   return parts[parts.length - 1] || '';
 }
 
-function generateTargetImage(sourceImage: string): string {
+function generateTargetImage(sourceImage: string, registry: string): string {
   const imageName = extractImageName(sourceImage);
   if (!imageName) return '';
-  return `${DEFAULT_TARGET_REGISTRY}/${imageName}`;
+  return `${registry}/${imageName}`;
 }
 
 /** 批量模式：解析多个源镜像（每行一个，# 开头为注释） */
@@ -108,17 +111,22 @@ export function TaskFormDialog({
   const [form, setForm] = useState<FormState>(DEFAULT_FORM);
   const [batchText, setBatchText] = useState('');
   const [batchTargetRegistry, setBatchTargetRegistry] =
-    useState(DEFAULT_TARGET_REGISTRY);
+    useState(DEFAULT_TARGET_REGISTRY_FALLBACK);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [userEditedTarget, setUserEditedTarget] = useState(false);
   const [cronPreview, setCronPreview] = useState<{ text: string; error?: string } | null>(
     null,
   );
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const errorSummaryRef = useRef<HTMLDivElement | null>(null);
 
   const createMutation = useCreateTask();
   const updateMutation = useUpdateTask();
   const batchCreateMutation = useBatchCreateTasks();
+  const { data: health } = useHealth();
+  // 运行时默认目标仓库：后端 DEFAULT_TARGET_REGISTRY 环境变量 → /api/health 下发
+  const defaultRegistry = health?.default_target_registry?.trim() || DEFAULT_TARGET_REGISTRY_FALLBACK;
 
   const isRepo = selectedType === 'repo';
 
@@ -130,7 +138,7 @@ export function TaskFormDialog({
     setSaving(false);
     setCronPreview(null);
     setBatchText('');
-    setBatchTargetRegistry(DEFAULT_TARGET_REGISTRY);
+    setBatchTargetRegistry(defaultRegistry);
     setUserEditedTarget(!!task);
     if (task) {
       setForm({
@@ -150,7 +158,11 @@ export function TaskFormDialog({
       setForm(DEFAULT_FORM);
       setSelectedType('once');
     }
-  }, [open, task]);
+  }, [open, task, defaultRegistry]);
+
+  useEffect(() => {
+    if (errors._form) errorSummaryRef.current?.focus();
+  }, [errors._form]);
 
   function setField<K extends keyof FormState>(key: K, value: FormState[K]) {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -160,11 +172,11 @@ export function TaskFormDialog({
   // 监听源镜像变化，自动填充目标镜像（仅新建模式）
   useEffect(() => {
     if (!open || isEdit || userEditedTarget || isRepo) return;
-    const target = generateTargetImage(form.source_image);
+    const target = generateTargetImage(form.source_image, defaultRegistry);
     if (target) {
       setForm((prev) => ({ ...prev, target_image: target }));
     }
-  }, [open, isEdit, userEditedTarget, isRepo, form.source_image]);
+  }, [open, isEdit, userEditedTarget, isRepo, form.source_image, defaultRegistry]);
 
   // Cron 描述预览（300ms 防抖，走 /api/tasks/cron/describe）
   useEffect(() => {
@@ -209,6 +221,11 @@ export function TaskFormDialog({
       if (!batchTargetRegistry.trim()) errs.batchTargetRegistry = '请输入目标仓库地址';
     }
     setErrors(errs);
+    if (Object.keys(errs).length > 0) {
+      requestAnimationFrame(() => {
+        formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+      });
+    }
     return Object.keys(errs).length === 0;
   }
 
@@ -283,7 +300,7 @@ export function TaskFormDialog({
     : mode === 'batch'
       ? `批量创建 ${parseBatchSources(batchText).length} 个任务`
       : selectedType === 'once'
-        ? '创建并执行'
+        ? '创建并入队'
         : '创建';
 
   return (
@@ -291,12 +308,20 @@ export function TaskFormDialog({
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{isEdit ? '编辑任务' : '新建同步任务'}</DialogTitle>
+          <DialogDescription>
+            配置镜像路由、调度策略与 TLS 校验；活动的一次性任务创建后会自动入队。
+          </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-4">
-          {errors._form && (
-            <div className="rounded-md bg-destructive/10 px-3 py-2 text-sm font-medium text-destructive">
-              {errors._form}
+        <form ref={formRef} onSubmit={handleSubmit} noValidate className="flex flex-col gap-4">
+          {Object.keys(errors).length > 0 && (
+            <div
+              ref={errorSummaryRef}
+              tabIndex={-1}
+              role="alert"
+              className="rounded-md border border-destructive/20 bg-destructive/10 px-3 py-2 text-sm font-medium text-destructive outline-none"
+            >
+              {errors._form ?? '请检查下方标记的字段后重试。'}
             </div>
           )}
 
@@ -354,7 +379,9 @@ export function TaskFormDialog({
                         ? '定时任务'
                         : '一次性'}
                   </span>
-                  <span className="text-xs">（不可修改）</span>
+                  <span className="text-xs">
+                    {isRepo ? '（不可修改）' : '（由 Cron 是否为空决定单次/定时）'}
+                  </span>
                 </div>
               )}
 
@@ -368,13 +395,14 @@ export function TaskFormDialog({
                       onChange={(e) => setField('source_repo', e.target.value)}
                       placeholder="quay.io/ascend/vllm-ascend 或 quay.io/ascend"
                       aria-invalid={!!errors.source_repo}
+                      aria-describedby="task-source-repo-help"
                     />
                     {errors.source_repo ? (
-                      <span className="text-xs font-semibold text-destructive">
+                      <span id="task-source-repo-help" className="text-xs font-semibold text-destructive">
                         {errors.source_repo}
                       </span>
                     ) : (
-                      <span className="text-xs text-success">
+                      <span id="task-source-repo-help" className="text-xs text-muted-foreground">
                         单镜像填镜像名（同步全部 tag），命名空间范围填命名空间地址
                       </span>
                     )}
@@ -387,16 +415,18 @@ export function TaskFormDialog({
                         id="task-target-repo"
                         value={form.target_repo}
                         onChange={(e) => setField('target_repo', e.target.value)}
-                        placeholder={DEFAULT_TARGET_REGISTRY}
+                        placeholder={defaultRegistry}
                         aria-invalid={!!errors.target_repo}
+                        aria-describedby="task-target-repo-help"
                       />
                       {errors.target_repo ? (
-                        <span className="text-xs font-semibold text-destructive">
-                          {errors.target_repo}
-                        </span>
-                      ) : (
-                        <span className="text-xs text-success">
-                          源的相对路径会追加到前缀后，如 {DEFAULT_TARGET_REGISTRY}/ascend/vllm-ascend:tag
+                          <span id="task-target-repo-help" className="text-xs font-semibold text-destructive">
+                            {errors.target_repo}
+                          </span>
+                        ) : (
+                          <span id="task-target-repo-help" className="text-xs text-muted-foreground">
+
+                          源的相对路径会追加到前缀后，如 {defaultRegistry}/ascend/vllm-ascend:tag
                         </span>
                       )}
                     </div>
@@ -439,9 +469,10 @@ export function TaskFormDialog({
                       onChange={(e) => setField('source_image', e.target.value)}
                       placeholder="docker.io/library/nginx:latest"
                       aria-invalid={!!errors.source_image}
+                      aria-describedby={errors.source_image ? 'task-source-image-error' : undefined}
                     />
                     {errors.source_image && (
-                      <span className="text-xs font-semibold text-destructive">
+                      <span id="task-source-image-error" className="text-xs font-semibold text-destructive">
                         {errors.source_image}
                       </span>
                     )}
@@ -456,12 +487,13 @@ export function TaskFormDialog({
                       placeholder={
                         isEdit
                           ? 'harbor.local/library/nginx:latest'
-                          : `${DEFAULT_TARGET_REGISTRY}/nginx:latest`
+                          : `${defaultRegistry}/nginx:latest`
                       }
                       aria-invalid={!!errors.target_image}
+                      aria-describedby={errors.target_image ? 'task-target-image-error' : undefined}
                     />
                     {errors.target_image && (
-                      <span className="text-xs font-semibold text-destructive">
+                      <span id="task-target-image-error" className="text-xs font-semibold text-destructive">
                         {errors.target_image}
                       </span>
                     )}
@@ -484,7 +516,9 @@ export function TaskFormDialog({
                       <Label htmlFor="task-schedule">
                         {selectedType === 'scheduled' && !isEdit
                           ? 'Cron 表达式 *'
-                          : 'Cron 表达式（可选，留空为单次）'}
+                          : isRepo
+                            ? 'Cron 表达式（可选，用于周期同步）'
+                            : 'Cron 表达式（可选，留空为单次）'}
                       </Label>
                       <Input
                         id="task-schedule"
@@ -492,21 +526,24 @@ export function TaskFormDialog({
                         onChange={(e) => setField('schedule', e.target.value)}
                         placeholder="0 2 * * *"
                         aria-invalid={!!errors.schedule}
+                        aria-describedby="task-schedule-feedback"
                       />
-                      {errors.schedule && (
-                        <span className="text-xs font-semibold text-destructive">
-                          {errors.schedule}
-                        </span>
-                      )}
-                      {cronPreview?.error ? (
-                        <span className="text-xs font-semibold text-destructive">
-                          {cronPreview.error}
-                        </span>
-                      ) : cronPreview?.text ? (
-                        <span className="text-xs font-semibold text-success">
-                          {cronPreview.text}
-                        </span>
-                      ) : null}
+                      <div id="task-schedule-feedback" className="space-y-1">
+                        {errors.schedule && (
+                          <span className="block text-xs font-semibold text-destructive">
+                            {errors.schedule}
+                          </span>
+                        )}
+                        {cronPreview?.error ? (
+                          <span className="block text-xs font-semibold text-destructive">
+                            {cronPreview.error}
+                          </span>
+                        ) : cronPreview?.text ? (
+                          <span className="block text-xs font-semibold text-success">
+                            {cronPreview.text}
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                     <div className="flex flex-col gap-1.5">
                       <Label>初始状态</Label>
@@ -572,6 +609,9 @@ export function TaskFormDialog({
                   跳过目标 TLS 验证
                 </label>
               </div>
+              <p className="-mt-2 text-xs leading-5 text-muted-foreground">
+                跳过 TLS 校验仅适用于受信网络或自签名环境；生产环境建议保持证书校验。
+              </p>
             </>
           )}
 
@@ -589,9 +629,10 @@ export function TaskFormDialog({
                   rows={8}
                   className="font-mono"
                   aria-invalid={!!errors.batchText}
+                  aria-describedby={errors.batchText ? 'batch-text-error' : undefined}
                 />
                 {errors.batchText && (
-                  <span className="text-xs font-semibold text-destructive">
+                  <span id="batch-text-error" className="text-xs font-semibold text-destructive">
                     {errors.batchText}
                   </span>
                 )}
@@ -606,17 +647,18 @@ export function TaskFormDialog({
                   id="batch-registry"
                   value={batchTargetRegistry}
                   onChange={(e) => setBatchTargetRegistry(e.target.value)}
-                  placeholder={DEFAULT_TARGET_REGISTRY}
+                  placeholder={defaultRegistry}
                   aria-invalid={!!errors.batchTargetRegistry}
+                  aria-describedby={errors.batchTargetRegistry ? 'batch-registry-error' : undefined}
                 />
                 {errors.batchTargetRegistry && (
-                  <span className="text-xs font-semibold text-destructive">
+                  <span id="batch-registry-error" className="text-xs font-semibold text-destructive">
                     {errors.batchTargetRegistry}
                   </span>
                 )}
                 <p className="text-xs text-muted-foreground">
                   镜像将自动提取名称并追加到此地址，例如：nginx:latest →{' '}
-                  {batchTargetRegistry || DEFAULT_TARGET_REGISTRY}/nginx:latest
+                  {batchTargetRegistry || defaultRegistry}/nginx:latest
                 </p>
                 <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
                   <CheckIcon className="size-3.5 text-success" />
@@ -627,7 +669,7 @@ export function TaskFormDialog({
               <div className="rounded-lg bg-muted/50 px-3 py-2 text-sm">
                 <div className="flex justify-between py-0.5">
                   <span className="text-muted-foreground">任务类型：</span>
-                  <span className="font-medium">单次同步（手动触发）</span>
+                  <span className="font-medium">单次同步（创建后自动入队）</span>
                 </div>
                 <div className="flex justify-between py-0.5">
                   <span className="text-muted-foreground">初始状态：</span>
@@ -637,7 +679,7 @@ export function TaskFormDialog({
             </>
           )}
 
-          <DialogFooter>
+          <DialogFooter className="sticky bottom-0 z-10 mt-2 bg-popover">
             <Button
               type="button"
               variant="ghost"

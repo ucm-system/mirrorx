@@ -22,6 +22,7 @@ Timeout semantics (see settings.SYNC_TIMEOUT / SYNC_INACTIVITY_TIMEOUT):
 """
 
 import asyncio
+import json
 import logging
 import os
 import random
@@ -129,6 +130,181 @@ def _build_skopeo_command(
     ])
 
     return cmd
+
+
+# Total budget of one `skopeo inspect` probe. Metadata is a nice-to-have for
+# the progress UI; a slow registry must never delay the sync start materially.
+_INSPECT_TIMEOUT = 30
+
+
+async def _run_inspect(args: list[str], image_ref: str, tls_verify: bool) -> dict | None:
+    """Run one `skopeo inspect` variant and parse its JSON output.
+
+    Mirrors the discovery.list_tags subprocess pattern: stderr merged into
+    stdout, total timeout, process killed on timeout/cancellation. Returns
+    None instead of raising — metadata is best-effort.
+    """
+    cmd = [settings.SKOPEO_PATH]
+    # --debug is a GLOBAL flag in skopeo and must precede the subcommand.
+    if settings.SKOPEO_DEBUG:
+        cmd.append("--debug")
+    cmd.extend(args)
+    if os.path.isfile(settings.REGISTRY_AUTH_FILE):
+        cmd.append(f"--authfile={settings.REGISTRY_AUTH_FILE}")
+    if not tls_verify:
+        cmd.append("--tls-verify=false")
+    cmd.append(f"docker://{image_ref}")
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=_START_NEW_SESSION,
+        )
+    except Exception as exc:
+        logger.debug("skopeo inspect failed to start for %s: %s", image_ref, exc)
+        return None
+
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), _INSPECT_TIMEOUT)
+    except asyncio.TimeoutError:
+        proc.kill()
+        logger.debug("skopeo inspect timed out for %s", image_ref)
+        return None
+    except asyncio.CancelledError:
+        proc.kill()
+        raise
+
+    if proc.returncode != 0:
+        text = out.decode("utf-8", errors="replace").strip()
+        logger.debug("skopeo inspect failed for %s: %s", image_ref, text[:200])
+        return None
+    try:
+        return json.loads(out.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        logger.debug("skopeo inspect returned non-JSON output for %s", image_ref)
+        return None
+
+
+def _strip_tag(image_ref: str) -> str:
+    """Return the reference without its tag: ``name[:tag]`` → ``name``.
+
+    ``containers/image`` rejects references that carry BOTH a tag and a
+    digest ("Docker references with both a tag and digest are currently
+    unsupported"), so digest-based child fetches must use the bare repo name.
+    The registry host (first segment containing '.', ':' or 'localhost') is
+    preserved, including its port.
+    """
+    ref = image_ref.split("@", 1)[0]  # drop any existing digest
+    parts = ref.split("/")
+    if len(parts) >= 2 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        host, path = parts[0], "/".join(parts[1:])
+    else:
+        host, path = "", ref
+    if ":" in path:
+        path = path.rsplit(":", 1)[0]
+    return f"{host}/{path}" if host else path
+
+
+async def inspect_image_metadata(image_ref: str, *, tls_verify: bool = True) -> dict | None:
+    """Best-effort source-image metadata probe for the progress UI.
+
+    `skopeo inspect` → ``Layers`` count, ``LayersData[].size`` and
+    ``Architecture``/``Os`` of the default manifest.
+    `skopeo inspect --raw` → platform list of all child manifests. Because
+    ``skopeo copy --all`` replicates EVERY platform, each child manifest is
+    also fetched (raw JSON, lowercase per-layer ``size``) and the layer count
+    plus byte size are summed across platforms to match the real work.
+
+    Returns ``{"layers_total", "size_bytes", "architectures"}`` or ``None``
+    when anything fails (skopeo missing, timeout, auth error, non-JSON
+    output). Callers must degrade gracefully — this never blocks the sync.
+
+    Note: ``--src-proxy`` is a copy-only flag, so inspect traffic follows the
+    process environment (HTTP(S)_PROXY), not the per-registry egress routing.
+    """
+    if not shutil.which(settings.SKOPEO_PATH):
+        logger.debug("skopeo inspect skipped: binary not found at '%s'", settings.SKOPEO_PATH)
+        return None
+
+    info = await _run_inspect(["inspect"], image_ref, tls_verify)
+    if not isinstance(info, dict):
+        return None
+
+    layers_data = info.get("LayersData") or []
+    layers_total = len(layers_data) or len(info.get("Layers") or [])
+    # skopeo serializes Go struct fields capitalized ("Size"); older builds
+    # may use lowercase. Accept both.
+    size_bytes = sum(
+        int(layer.get("Size") or layer.get("size") or 0)
+        for layer in layers_data
+        if isinstance(layer, dict)
+    )
+
+    architectures: list[str] = []
+    child_manifests: list[str] = []
+    raw = await _run_inspect(["inspect", "--raw"], image_ref, tls_verify)
+    if isinstance(raw, dict):
+        for manifest in raw.get("manifests") or []:
+            # copy --all copies EVERY manifest in the index, including
+            # signature/attestation entries (unknown/unknown) — all of them
+            # carry blobs and belong in the progress denominator.
+            if manifest.get("digest"):
+                child_manifests.append(manifest["digest"])
+            platform = manifest.get("platform") or {}
+            arch = platform.get("architecture")
+            if not arch or arch == "unknown":
+                continue
+            ref = f"{platform.get('os', 'unknown')}/{arch}"
+            if platform.get("variant"):
+                ref = f"{ref}/{platform['variant']}"
+            architectures.append(ref)
+
+    if not architectures:
+        arch = info.get("Architecture")
+        if arch:
+            architectures.append(f"{info.get('Os') or 'unknown'}/{arch}")
+
+    # copy --all replicates EVERY platform in the index, so the progress
+    # denominator (layer count) and size must sum all child manifests —
+    # using only the default variant would saturate percent at roughly
+    # 1/N of the real work. Fetch each child manifest (raw JSON carries
+    # lowercase per-layer "size") and aggregate. Bound the fetch count;
+    # on any failure fall back to the default-variant totals.
+    if 0 < len(child_manifests) <= 24:
+        summed_layers = 0
+        summed_size = 0
+        all_children_ok = True
+        repo_name = _strip_tag(image_ref)
+        for digest in child_manifests:
+            child = await _run_inspect(
+                ["inspect", "--raw"],
+                f"{repo_name}@{digest}",
+                tls_verify,
+            )
+            if isinstance(child, dict) and child.get("layers"):
+                summed_layers += len(child["layers"])
+                summed_size += sum(
+                    int(layer.get("size") or layer.get("Size") or 0)
+                    for layer in child["layers"]
+                    if isinstance(layer, dict)
+                )
+            else:
+                all_children_ok = False
+        if all_children_ok:
+            layers_total = summed_layers
+            size_bytes = summed_size
+        else:
+            logger.debug("Child manifest fetch incomplete for %s; using default-variant totals", image_ref)
+
+    if layers_total == 0 and not architectures:
+        return None
+    return {
+        "layers_total": layers_total,
+        "size_bytes": size_bytes,
+        "architectures": architectures,
+    }
 
 
 def _check_skopeo_builtin_retry_support() -> bool:

@@ -6,11 +6,7 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* ═══════════════════════════════════════════════════════════════
-   C2「暗夜台账」设计语言（定稿）
-   近黑底 + 唯一强调电蓝 + 去饱和语义色 + Geist Mono 数据字 + 7px 圆角
-   规格来源：.oil-ui/redesign/design-note-v1.md
-   ═══════════════════════════════════════════════════════════════ */
+/* Modern operations console: neutral surfaces, compact data, and clear status. */
 
 @theme inline {
     --font-heading: var(--font-sans);
@@ -51,7 +47,7 @@
     --color-card: var(--card);
     --color-foreground: var(--foreground);
     --color-background: var(--background);
-    /* 控件圆角统一 7px */
+    /* Shared control and panel radii. */
     --radius-sm: calc(var(--radius) * 0.6);
     --radius-md: calc(var(--radius) * 0.85);
     --radius-lg: var(--radius);
@@ -63,14 +59,15 @@
 
 /* ── Light（冷灰辅助，同结构）────────────────────────────────── */
 :root {
-    --background: #f2f4f8;
+    color-scheme: light;
+    --background: #f6f7f9;
     --foreground: #1a2230;
     --card: #ffffff;
     --card-foreground: #1a2230;
     --popover: #ffffff;
     --popover-foreground: #1a2230;
-    /* 唯一强调电蓝（加深保证 ≥4.5:1） */
-    --primary: #3b6fe0;
+    /* Blue is reserved for primary actions, focus, and active work. */
+    --primary: #2563eb;
     --primary-foreground: #ffffff;
     --secondary: #eaedf4;
     --secondary-foreground: #1a2230;
@@ -82,29 +79,30 @@
     --destructive: #c93c32;
     --success: #1f7a3d;
     --warning: #9a6a08;
-    --info: #3b6fe0;
+    --info: #2563eb;
     --paused: #6e7681;
     --border: #e1e6ee;
     --input: #d6dce7;
-    --ring: #3b6fe0;
-    --chart-1: #3b6fe0;
+    --ring: #2563eb;
+    --chart-1: #2563eb;
     --chart-2: #1f7a3d;
     --chart-3: #c93c32;
     --chart-4: #9a6a08;
     --chart-5: #6e7681;
-    --radius: 0.4375rem;
+    --radius: 0.625rem;
     --sidebar: #ffffff;
     --sidebar-foreground: #1a2230;
-    --sidebar-primary: #3b6fe0;
+    --sidebar-primary: #2563eb;
     --sidebar-primary-foreground: #ffffff;
     --sidebar-accent: #eaedf4;
     --sidebar-accent-foreground: #1a2230;
     --sidebar-border: #e1e6ee;
-    --sidebar-ring: #3b6fe0;
+    --sidebar-ring: #2563eb;
 }
 
 /* ── Dark（主导）─────────────────────────────────────────────── */
 .dark {
+    color-scheme: dark;
     --background: #0c0d10;
     --foreground: #e8eaf0;
     --card: #131519;
@@ -149,12 +147,14 @@
     @apply border-border outline-ring/50;
     }
   body {
-    @apply bg-background text-foreground;
-    font-size: 13.5px;
+    @apply bg-background text-foreground antialiased;
+    font-size: 14px;
     line-height: 1.5;
     }
   html {
     @apply font-sans;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
     }
   ::selection {
     background: color-mix(in oklab, var(--primary) 22%, transparent);
@@ -168,12 +168,23 @@
 
 /* ── 动效 ───────────────────────────────────────────────────── */
 
-/* 全站唯一循环动画：运行中状态点 pulse */
+/* 循环动画清单：运行中状态点 pulse + 迷你进度条 shimmer */
 @keyframes status-pulse {
   50% { box-shadow: 0 0 0 6px color-mix(in oklab, var(--primary) 8%, transparent); }
 }
 .animate-status-pulse {
   animation: status-pulse 1.8s ease-in-out infinite;
+}
+
+/* 行内迷你进度条：同步中带流光；reduced-motion 下退化为静态渐变（仍可读） */
+@keyframes progress-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+.progress-fill-syncing {
+  background: linear-gradient(90deg, var(--info) 0%, color-mix(in oklab, var(--info) 55%, white) 50%, var(--info) 100%);
+  background-size: 200% 100%;
+  animation: progress-shimmer 2s infinite linear;
 }
 
 /* 选中指示滑块（150ms 滑动） */
@@ -188,6 +199,23 @@
 }
 .entrance {
   animation: rise-in 0.28s cubic-bezier(0.2, 0.7, 0.3, 1) both;
+}
+
+/* ── Live2D 看板娘（左下角，页脚之上；widget 自带 #waifu 样式在此覆盖）── */
+body.live2d-on #waifu {
+  position: fixed !important;
+  left: 0 !important;
+  right: auto !important;
+  bottom: 40px !important;
+  z-index: 30 !important; /* 低于抽屉(40)/弹窗(50)，不遮挡交互层 */
+}
+body.live2d-hidden #waifu {
+  display: none !important;
+}
+@media (max-width: 767px) {
+  body.live2d-on #waifu {
+    display: none !important; /* 控制台以桌面为主，小屏默认不占位 */
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

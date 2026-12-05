@@ -44,13 +44,13 @@ function hasActiveWork(items: SyncTask[] | undefined): boolean {
 
 /** Paginated task list. Keeps previous data while refetching, so an error
  * never blanks the table and paging feels instant. */
-export function useTasks(params: ListTasksParams) {
+export function useTasks(params: ListTasksParams, globalActiveWork = false) {
   return useQuery({
     queryKey: taskKeys.list(params),
     queryFn: () => apiClient.listTasks(params),
     placeholderData: keepPreviousData,
     refetchInterval: (query) =>
-      hasActiveWork((query.state.data as PaginatedTasks | undefined)?.items)
+      globalActiveWork || hasActiveWork((query.state.data as PaginatedTasks | undefined)?.items)
         ? 10000
         : false,
   });
@@ -77,11 +77,12 @@ export function useHealth() {
 }
 
 /** Single task（子任务视图取父任务详情：详情接口为 repo 父任务附带 children_stats）。 */
-export function useTask(id: number | null) {
+export function useTask(id: number | null, activeWork = false) {
   return useQuery({
     queryKey: taskKeys.detail(id ?? 0),
     queryFn: () => apiClient.getTask(id as number),
     enabled: id !== null && id > 0,
+    refetchInterval: activeWork ? 5000 : false,
   });
 }
 
@@ -157,7 +158,7 @@ export function useResumeTask() {
 }
 
 export function useBatchRun() {
-  return useInvalidatingMutation(() => apiClient.batchRun());
+  return useInvalidatingMutation((ids: number[]) => apiClient.batchRun(ids));
 }
 
 export function useBatchDelete() {

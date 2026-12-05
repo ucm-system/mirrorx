@@ -1,0 +1,492 @@
+# MirrorX Agent and API Guide
+
+> Canonical complete guide for AI agents and automation. The short `/llms.txt` file is navigation only. Use `/openapi.json` for exact generated schemas and this guide for operational semantics.
+
+## 1. Safety and prerequisites
+
+MirrorX manages real outbound image copies. Before making changes:
+
+- MirrorX management APIs, including `/api/agent/*`, currently have **no user authentication or authorization**. Do not expose them directly to an untrusted network. Use a trusted authenticating gateway, ingress policy, VPN, or private network. CORS is not authentication.
+- Registry credentials are separate from management-API access. They are read from the configured skopeo auth file and are used only for outbound registry operations.
+- A successful create, run, or import response means that a database task was created or accepted into a queue. It does **not** mean that an image copy completed.
+- The default Agent target comes from the `DEFAULT_TARGET_REGISTRY` env var (default placeholder `registry.example.com/your-project`, not a usable production registry). Always pass an explicit `target_registry`.
+- Agent imports skip source and destination TLS verification by default. Prefer the regular task API with TLS verification enabled whenever the registries have valid certificates.
+- Run exactly one MirrorX replica. SQLite, the in-process queue, cancellation registry, SSE buffers, and rate-limit state are not designed for horizontal scale-out. The supplied Kubernetes deployment uses `replicas: 1` and `Recreate`.
+
+## 2. Base URL, discovery, and API references
+
+Use one deployment origin and append the paths below. Examples use:
+
+```bash
+MIRRORX_URL="http://localhost:8000"  # direct local backend
+# For the all-in-one example mapped to port 8080, use http://localhost:8080.
+```
+
+Discover the current deployment:
+
+```bash
+curl -sS "$MIRRORX_URL/api"
+```
+
+Typical response:
+
+```json
+{
+  "service": "MirrorX",
+  "version": "1.0.0",
+  "links": {
+    "swagger_ui": "/docs",
+    "redoc": "/redoc",
+    "openapi": "/openapi.json",
+    "llms": "/llms.txt",
+    "llms_full": "/llms-full.txt",
+    "agent_health": "/api/agent/health"
+  }
+}
+```
+
+| Resource | Path | Purpose |
+|---|---|---|
+| Service discovery | `GET /api` | Version and stable, deployment-relative links |
+| OpenAPI | `GET /openapi.json` | Exact machine-readable schemas and routes |
+| Swagger UI | `GET /docs` | Interactive requests |
+| ReDoc | `GET /redoc` | API reference |
+| Short Agent navigation | `GET /llms.txt` | Links only |
+| Complete Agent guide | `GET /llms-full.txt` | This document |
+| Liveness | `GET /api/health` or `GET /health` | Basic process health |
+| Readiness | `GET /api/ready` | Database, scheduler, and skopeo checks; returns 503 when degraded |
+| Agent capacity | `GET /api/agent/health` | Default target and queue/concurrency snapshot |
+
+The OpenAPI, Swagger, and ReDoc paths are at the server root, not under `/api`. In local Vite development, use the backend origin (normally port 8000) for backend discovery and interactive API docs. The static `llms.txt` files are available from the frontend/public directory in development and from the web origin in the all-in-one deployment.
+
+## 3. Fastest safe Agent workflow
+
+### Step 1: inspect health and capacity
+
+```bash
+curl -sS "$MIRRORX_URL/api/ready"
+curl -sS "$MIRRORX_URL/api/agent/health"
+```
+
+Do not start a large import when readiness is degraded. Agent health includes `max_concurrent` (3), `currently_running`, `queued_tasks`, and `slots_available`; these values are snapshots and can change immediately.
+
+### Step 2: import explicit source images
+
+```bash
+curl -sS -X POST "$MIRRORX_URL/api/agent/import" \
+  -H "Content-Type: application/json" \
+  -H "X-Request-ID: agent-import-2026-001" \
+  -d '{
+    "images": [
+      "docker.io/library/nginx:latest",
+      "docker.io/library/redis:7-alpine"
+    ],
+    "target_registry": "harbor.example.com/mirror",
+    "execute": true
+  }'
+```
+
+Replace `harbor.example.com/mirror` with a real registry/namespace. The request contract is:
+
+| Field | Type | Required | Semantics |
+|---|---|---|---|
+| `images` | array of strings | yes | 1 to 100 source image references per request |
+| `target_registry` | string | no, but strongly recommended | Prefix prepended to the final path segment of each source reference |
+| `execute` | boolean | no; default `true` | `true`: create each active `once` task and queue it exactly once. `false`: create active tasks without queueing them |
+
+Target generation intentionally keeps only the last source path segment. For example, `quay.io/ascend/vllm-ascend:v1` with target prefix `harbor.example.com/mirror` becomes `harbor.example.com/mirror/vllm-ascend:v1`. Use repository tasks when source relative paths must be preserved.
+
+Agent-created tasks have `task_type="once"`, `status="active"`, `src_tls_verify=false`, and `dest_tls_verify=false`. The import endpoint does not accept per-request TLS or proxy fields. Use `POST /api/tasks` when secure TLS settings or other task controls are needed.
+
+Example response:
+
+```json
+{
+  "total": 2,
+  "success_count": 2,
+  "failed_count": 0,
+  "results": [
+    {
+      "source_image": "docker.io/library/nginx:latest",
+      "target_image": "harbor.example.com/mirror/nginx:latest",
+      "task_id": 41,
+      "success": true,
+      "queued": true,
+      "error": null
+    },
+    {
+      "source_image": "docker.io/library/redis:7-alpine",
+      "target_image": "harbor.example.com/mirror/redis:7-alpine",
+      "task_id": 42,
+      "success": true,
+      "queued": true,
+      "error": null
+    }
+  ],
+  "message": "Successfully created and queued 2 images"
+}
+```
+
+Interpret every item independently:
+
+- `success=true` means that item's task was created.
+- `queued=true` means that new task was accepted into the asynchronous queue. It does not mean skopeo has started or finished.
+- With `execute=false`, a successful item has `queued=false`, `status="active"`, and an empty or null `last_status`. Queue it later with `POST /api/tasks/{task_id}/run`.
+- With `execute=true`, do not call `/run` on the newly returned task: creation already performed the single queue transition, and a second run request can be rejected as already queued/running.
+- Partial failure is represented inside an HTTP 200 response. Check `failed_count` and every `results[]` item; failed items have `task_id=null`, `success=false`, `queued=false`, and an `error` string.
+- More than 100 images, an empty top-level list, or malformed field types are request-validation failures and normally return FastAPI's HTTP 422 `detail` format rather than per-item results.
+
+### Step 3: poll each returned task ID
+
+```bash
+curl -sS "$MIRRORX_URL/api/agent/status/41"
+```
+
+Example status response:
+
+```json
+{
+  "task_id": 41,
+  "source_image": "docker.io/library/nginx:latest",
+  "target_image": "harbor.example.com/mirror/nginx:latest",
+  "status": "active",
+  "last_status": "running",
+  "last_run_time": "2026-12-04T09:00:00+00:00",
+  "is_running": true
+}
+```
+
+Poll at a moderate interval, such as every 5 to 10 seconds, with an automation-specific overall deadline:
+
+- `last_status="queued"`: accepted but not yet executing.
+- `last_status="running"`: dispatched or executing; `is_running` is true.
+- Terminal values are `success`, `failed`, `cancelled`, and `completed`. Stop waiting for that run and inspect logs when the result is not `success`.
+- Null or empty `last_status` means no execution has been queued/recorded yet, as with `execute=false`.
+- `status` (`active`, `paused`, or `completed`) is the task lifecycle/configuration state, not the result of the latest copy. Do not use it as a substitute for `last_status`.
+- Scheduled tasks can run again after a terminal result. Use `last_run_time` and the persisted log timestamps to associate observations with a particular run.
+- A repo parent's terminal result describes discovery/expansion, not completion of all child copies; poll its children separately as described below.
+
+The same execution fields are available from `GET /api/tasks/{task_id}`. After a terminal result, fetch persisted logs with `GET /api/tasks/{task_id}/logs`.
+
+## 4. Queue and execution semantics
+
+MirrorX has one queue path for manual, one-time, cron-fired, and repo-generated work:
+
+1. Submission writes `last_status="queued"` to SQLite.
+2. The queue runner polls every 5 seconds in FastAPI's main event loop.
+3. It dispatches queued active tasks in creation-time order, up to **3 concurrent sync operations**.
+4. It writes `running` before dispatch to avoid duplicate dispatch during overlapping polls.
+5. Normal image tasks run through the shared `execute_sync` pipeline; repo tasks run discovery/expansion and create ordinary `once` children.
+6. Final state and logs are persisted as `success`, `failed`, or `cancelled`.
+
+Consequences for automation:
+
+- HTTP success from `/run`, batch-run, or Agent import is asynchronous acceptance only.
+- Queue wait time is unbounded by the import request; impose your own wait deadline and report `queued` distinctly from failure.
+- Pausing a task removes its cron schedule and clears a queued marker. Pausing does not cancel an already running skopeo process; use cancellation for that.
+- Cancelling or pausing a scheduled task does not by itself redefine its cron configuration. Resume only when future scheduling is desired.
+- On restart, persisted queued tasks resume. Stale running rows are marked failed during startup. A sync interrupted by a restart is not assumed to have completed.
+
+## 5. Creating all three task types
+
+Use `POST /api/tasks` for full task control. It returns HTTP 201 and a task object.
+
+### 5.1 One-time image task (`once`)
+
+```bash
+curl -sS -X POST "$MIRRORX_URL/api/tasks" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source_image": "docker.io/library/nginx:latest",
+    "target_image": "harbor.example.com/mirror/nginx:latest",
+    "task_type": "once",
+    "status": "active",
+    "src_tls_verify": true,
+    "dest_tls_verify": true
+  }'
+```
+
+An active `once` task created through this endpoint is queued by default. This differs from Agent import with `execute=false`. Poll its status; creation is not completion.
+
+### 5.2 Cron-scheduled image task (`scheduled`)
+
+```bash
+curl -sS -X POST "$MIRRORX_URL/api/tasks" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source_image": "docker.io/library/nginx:latest",
+    "target_image": "harbor.example.com/mirror/nginx:latest",
+    "task_type": "scheduled",
+    "status": "active",
+    "schedule": "0 2 * * *",
+    "src_tls_verify": true,
+    "dest_tls_verify": true
+  }'
+```
+
+A scheduled task requires a valid cron expression. Use the standard five-field form `minute hour day-of-month month day-of-week`; schedules are evaluated in `Asia/Shanghai`. Cron firing only enqueues the task—it does not bypass the queue or execute skopeo directly.
+
+The web UI obtains human-readable cron text from the live backend endpoint:
+
+```bash
+curl -sS --get "$MIRRORX_URL/api/tasks/cron/describe" \
+  --data-urlencode 'expr=0 2 * * *'
+```
+
+Invalid expressions return the MirrorX `INVALID_CRON` error envelope.
+
+### 5.3 Repository task (`repo`)
+
+```bash
+curl -sS -X POST "$MIRRORX_URL/api/tasks" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source_repo": "quay.io/ascend/vllm-ascend",
+    "target_repo": "harbor.example.com/mirror",
+    "task_type": "repo",
+    "repo_scope": "image",
+    "tag_filter": "^v[0-9]+",
+    "status": "active",
+    "schedule": "0 3 * * *",
+    "src_tls_verify": true,
+    "dest_tls_verify": true
+  }'
+```
+
+Repository task fields:
+
+- `source_repo`: one source image repository or a namespace.
+- `target_repo`: target prefix. The source path without its registry host is appended. The example can produce `harbor.example.com/mirror/ascend/vllm-ascend:v1`.
+- `repo_scope="image"`: discover all tags of one image repository.
+- `repo_scope="namespace"`: discover repositories below a namespace and their tags. Quay.io namespaces use Quay API v1; other registries use Registry v2 `/_catalog` discovery.
+- `tag_filter`: optional regular expression applied to tag names. An invalid expression behaves as no filter; validate it in automation before submission.
+- `schedule`: optional for repo tasks. With a cron expression, active tasks are triggered repeatedly. With an empty/missing schedule, an active repo task is queued once at creation.
+- General task creation defaults both TLS verification fields to `true`. This is different from the Agent import defaults.
+
+A repo run performs anti-pile-up checks, source discovery, target-side tag comparison, and child creation. Existing target tags are skipped unless the next run was queued with `POST /api/tasks/{parent_id}/run?force_full=true`. Each missing tag becomes a queued active `once` child with `parent_id` set to the repo parent.
+
+Parent `success` means discovery/expansion succeeded (including the case where no new tags were needed). It does not prove that all children finished. List and inspect children:
+
+```bash
+curl -sS "$MIRRORX_URL/api/tasks?parent_id=51&limit=100"
+```
+
+The default task list hides children and returns only top-level tasks. Parent task responses can include `children_stats` with `queued`, `running`, `success`, `failed`, `cancelled`, and `total` counts. Poll the children until none remain queued/running and inspect each failed or cancelled child.
+
+## 6. Task management endpoint summary
+
+| Method and path | Behavior |
+|---|---|
+| `POST /api/tasks` | Create a task; active once tasks and cron-less active repo tasks queue at creation |
+| `GET /api/tasks` | Paginated top-level task list; default `skip=0`, `limit=50`, maximum `limit=1000` |
+| `GET /api/tasks/{id}` | Task details, including repo `children_stats` where applicable |
+| `PUT /api/tasks/{id}` | Partial update; schedule/status changes update scheduler registration |
+| `DELETE /api/tasks/{id}` | Delete task and logs; queued/running work is cancelled first; repo deletion cascades to children |
+| `POST /api/tasks/{id}/run` | Set an eligible active task to `queued`; repo supports `?force_full=true` |
+| `POST /api/tasks/{id}/pause` | Pause scheduling and remove a queued marker |
+| `POST /api/tasks/{id}/resume` | Resume a paused task and restore cron registration when configured |
+| `POST /api/tasks/{id}/cancel` | Cancel a queued or running task |
+| `GET /api/tasks/stats` | Top-level counts, separate child count, and current concurrency |
+| `POST /api/tasks/batch-run` | No body: queue all eligible active tasks. With `{"ids": [...]}`: queue exactly those tasks with per-item results |
+| `POST /api/tasks/batch` | Create multiple non-repo tasks with per-item results |
+| `POST /api/tasks/batch-delete` | Delete IDs with per-item results; repo parents cascade |
+| `POST /api/tasks/batch-cancel` | Cancel IDs with per-item results |
+| `POST /api/tasks/{id}/children/cancel` | Cancel queued/running children while retaining child history |
+| `POST /api/tasks/{id}/children/delete` | Cancel running children as needed and delete all children, retaining the parent |
+| `GET /api/tasks/{id}/logs` | Persisted execution logs, newest first |
+| `GET /api/tasks/{id}/logs/stream` | Live `text/event-stream` output |
+| `GET /api/tasks/cron/describe?expr=...` | Backend-generated human-readable cron description |
+
+List filters are `status`, `last_status`, `task_type`, `search`, and `parent_id`, plus `skip` and `limit`. `task_type` accepts comma-separated values such as `scheduled,repo`. `search` matches source/target image or repository fields. Action responses usually contain `message`, `task_id`, and optionally `log_id`; their HTTP success is not a copy result.
+
+### Sync progress (`sync_progress`)
+
+While an image task is running, `GET /api/tasks` and `GET /api/tasks/{id}` may carry a `sync_progress` object:
+
+```json
+{ "percent": 45, "layers_total": 12, "layers_done": 5, "size_bytes": 1288490188, "architectures": ["linux/amd64", "linux/arm64"] }
+```
+
+- Treat it as an ESTIMATE. skopeo's non-TTY output only reveals which layers have started copying, so `percent = layers_done / layers_total` (capped at 99 until completion). Derive any ETA client-side from `percent` and `last_run_time`, and present it as approximate.
+- For multi-arch sources, `layers_total` and `size_bytes` sum ALL platforms in the index (each child manifest is fetched and aggregated), matching what `skopeo copy --all` actually copies. `architectures` lists the platforms parsed from the index. If child manifest fetches fail, the totals fall back to the default variant.
+- The field is absent when the inspect probe fails (unknown registry, timeout, non-JSON output), when the task is not running, and for repo parents — parents expose child progress via `children_stats` instead.
+- The SSE log stream attaches the same object as an optional `progress` field on line frames.
+
+## 7. Logs and SSE
+
+### Persisted logs
+
+```bash
+curl -sS "$MIRRORX_URL/api/tasks/41/logs?limit=50"
+```
+
+`limit` defaults to 50 and ranges from 1 to 500. The response is a newest-first array with `id`, `task_id`, `started_at`, `finished_at`, `status`, `output`, and `error`. Log status can be `running`, `success`, `failed`, or `cancelled`. Use logs to diagnose registry authentication, TLS, network, timeout, and skopeo failures after polling reaches a terminal state.
+
+### Live output
+
+```bash
+curl -N -sS -H 'Accept: text/event-stream' \
+  "$MIRRORX_URL/api/tasks/41/logs/stream"
+```
+
+Events use JSON in SSE `data:` records:
+
+```text
+data: {"line":"Copying blob sha256:...","task_id":41}
+
+data: {"done":true,"task_id":41}
+
+```
+
+Operational rules:
+
+- The stream can wait up to about 30 seconds for a queued task's live buffer to appear.
+- A line event contains output; a `done` event closes the stream.
+- `done` means the live stream ended, **not** that synchronization succeeded. If no run starts, the endpoint can also emit `done`. Always confirm through status polling and persisted logs.
+- Live buffers are temporary and capped; persisted logs are the historical record. Reconnecting to SSE is not a replacement for fetching history.
+- Disable client/proxy response buffering. The API sends `Cache-Control: no-cache` and `X-Accel-Buffering: no`.
+
+## 8. Cancellation and repository child control
+
+Cancel one task:
+
+```bash
+curl -sS -X POST "$MIRRORX_URL/api/tasks/41/cancel"
+```
+
+- A queued task is removed from dispatch immediately and marked `cancelled`.
+- A running task is cancelled and awaited; on POSIX, skopeo is killed as a process group. The persisted task/log state becomes `cancelled`.
+- A task that is neither queued nor running normally produces `TASK_CANNOT_RUN` (HTTP 400).
+- Poll after cancellation and inspect logs; do not infer a final state solely from the action response.
+- To stop future cron triggers, pause the scheduled/repo parent as well. Cancellation applies to current work, not future schedule intent.
+
+For a repo parent, use the child-specific endpoints to cancel or delete its generated tasks. Deleting the parent cascades cancellation/deletion to children. Cancelling the parent producer is not a substitute for monitoring or cancelling already-created children.
+
+Batch cancellation and deletion use the partial-success contract below.
+
+## 9. Batch operations and partial success
+
+### Batch create
+
+```bash
+curl -sS -X POST "$MIRRORX_URL/api/tasks/batch" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "tasks": [
+      {
+        "source_image": "docker.io/library/nginx:latest",
+        "target_image": "harbor.example.com/mirror/nginx:latest",
+        "task_type": "once",
+        "status": "active"
+      },
+      {
+        "source_image": "docker.io/library/redis:7-alpine",
+        "target_image": "harbor.example.com/mirror/redis:7-alpine",
+        "task_type": "scheduled",
+        "schedule": "0 2 * * *",
+        "status": "active"
+      }
+    ]
+  }'
+```
+
+Batch create returns HTTP 201 with `created`, `failed`, `total_requested`, `total_created`, and `total_failed`. Entries in `failed` contain the input `index`, an `error`, and `task_data`. The request can succeed at the HTTP level while individual items fail. Repo tasks are rejected per item. Active once tasks created successfully are queued automatically; creation and queueing still do not imply sync completion.
+
+### Batch delete or cancel
+
+```bash
+curl -sS -X POST "$MIRRORX_URL/api/tasks/batch-cancel" \
+  -H "Content-Type: application/json" \
+  -d '{"ids": [41, 42]}'
+```
+
+Use the same body for `/api/tasks/batch-delete`. The ID list must contain 1 to 500 entries. HTTP 200 responses include `total`, `succeeded`, `failed`, and `results[]`; each result has `id`, `success`, and optional `error`. Always inspect per-item results. Batch run has no per-ID request body and reports the number queued in its action message.
+
+Agent import has its own partial-success fields (`success_count`, `failed_count`, and item `error`) as described earlier. Do not treat any of these batch response shapes as the MirrorX domain-error envelope.
+
+## 10. Errors, request IDs, and rate limiting
+
+### MirrorX domain-error envelope
+
+Domain errors, unexpected server errors, and generated rate-limit responses use:
+
+```json
+{
+  "error": {
+    "code": "TASK_NOT_FOUND",
+    "message": "Task 123 not found",
+    "details": {
+      "task_id": 123
+    }
+  },
+  "request_id": "abc12345"
+}
+```
+
+Common codes include `TASK_NOT_FOUND`, `INVALID_CRON`, `TASK_ALREADY_PAUSED`, `TASK_ALREADY_ACTIVE`, `TASK_CANNOT_RUN`, `VALIDATION_ERROR`, `RATE_LIMITED`, and `INTERNAL_ERROR`. Synchronization failures normally appear in task/log state after asynchronous execution rather than as an error from the original queue request.
+
+### FastAPI `detail` responses
+
+Not every error uses the MirrorX envelope. FastAPI request validation (HTTP 422) and framework-generated errors such as an unknown route can use the standard `detail` field, for example:
+
+```json
+{
+  "detail": [
+    {
+      "loc": ["body", "images"],
+      "msg": "List should have at most 100 items after validation, not 101",
+      "type": "too_long"
+    }
+  ]
+}
+```
+
+Clients must handle both shapes. Per-item batch failures are strings inside an otherwise successful response and are a third, intentionally different reporting mechanism.
+
+### Request IDs
+
+Send `X-Request-ID` when an existing automation trace ID should be preserved; otherwise MirrorX generates one. Responses carry the same `X-Request-ID` header. MirrorX error envelopes also include `request_id`, matching the header. Use it to correlate server logs and user reports. FastAPI `detail` responses still carry the response header even though their body has no MirrorX `request_id` field.
+
+### Rate limit
+
+The default limit is **600 requests per client IP per rolling 60-second window**, configurable with `RATE_LIMIT_REQUESTS_PER_MINUTE`. The state is process-local and in memory. `/api/health`, `/api/ready`, and `/health` are exempt; Agent and task APIs are not.
+
+An exceeded limit returns HTTP 429 with the MirrorX error envelope, `error.code="RATE_LIMITED"`, `Retry-After: 60`, and `X-Request-ID`. Back off, batch where appropriate, and avoid tight status polling loops. The single-replica requirement also prevents inconsistent process-local limiter state across replicas.
+
+## 11. Registry authentication, TLS, and proxies
+
+### Registry authentication
+
+Mount a Docker-compatible auth file and configure `REGISTRY_AUTH_FILE` (default `/etc/skopeo/auth.json`). If the file exists, skopeo receives `--authfile=...` for source and destination registry access:
+
+```json
+{
+  "auths": {
+    "docker.io": {"auth": "BASE64_USERNAME_COLON_PASSWORD"},
+    "harbor.example.com": {"auth": "BASE64_USERNAME_COLON_PASSWORD"}
+  }
+}
+```
+
+Store the file in a secret or read-only mount, restrict its permissions, rotate credentials, and never commit it. The API does not accept registry usernames/passwords in Agent import requests. Management API callers still need external gateway protection even when registry auth is configured.
+
+### TLS
+
+Regular task creation defaults `src_tls_verify` and `dest_tls_verify` to `true`; false values become skopeo's `--src-tls-verify=false` and `--dest-tls-verify=false`. Agent import deliberately sets both to false for automation compatibility, so prefer explicit regular tasks for production when certificate verification matters. Skipping TLS verification does not provide registry authentication and weakens transport security.
+
+### Proxies
+
+Global `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` environment variables are inherited by skopeo. For distinct source/destination egress, set `SKOPEO_SRC_PROXY` and `SKOPEO_DEST_PROXY`; MirrorX passes them as skopeo `--src-proxy` and `--dest-proxy` flags. Do not send obsolete `source_proxy` or `target_proxy` task fields. Confirm that the deployed skopeo version supports the flags before enabling them.
+
+## 12. Production automation checklist
+
+1. Restrict the unauthenticated management API at the network/gateway layer.
+2. Confirm `/api/ready` and review `/api/agent/health` capacity.
+3. Mount registry credentials and verify TLS policy; never rely on the placeholder target.
+4. Prefer an explicit target and TLS-verifying regular tasks for production. If using Agent import, acknowledge its TLS defaults.
+5. Attach/propagate `X-Request-ID` and retain it with returned task IDs.
+6. Inspect every item in import and batch responses; HTTP 200/201 can contain partial failures.
+7. Never equate create/run/import success with completed synchronization.
+8. Poll `last_status` until it leaves `queued`/`running`, then verify terminal state and persisted logs. For repo parents, also drain and inspect children.
+9. Use cancellation for active work and pause for future cron intent.
+10. Keep one MirrorX replica and stay well below the default 600 requests/minute/IP limit.

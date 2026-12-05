@@ -1,4 +1,4 @@
-/** 计数条：stats 内联文字化（数字 250ms 缓动，可打断；mono + tabular-nums）。 */
+/** Compact inline task counts; deliberately not a card dashboard. */
 
 import { useAnimatedNumber } from '@/hooks/useAnimatedNumber';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -16,18 +16,22 @@ function Stat({
 }) {
   const display = useAnimatedNumber(value);
   return (
-    <span className="flex items-center gap-1">
+    <span className="flex items-baseline gap-1.5 whitespace-nowrap">
+      <span className="text-xs text-muted-foreground">{label}</span>
       <b
         className={cn(
-          'font-mono text-[13px] font-semibold tabular-nums',
+          'font-mono text-sm font-semibold tabular-nums',
           className ?? 'text-foreground',
         )}
       >
         {display}
       </b>
-      {label}
     </span>
   );
+}
+
+function Divider() {
+  return <span aria-hidden className="hidden h-3 w-px bg-border sm:block" />;
 }
 
 export function StatsLine({
@@ -35,16 +39,19 @@ export function StatsLine({
   loading,
   childrenStats,
   parentId,
+  serviceState,
 }: {
   stats?: StatsResponse | null;
   loading?: boolean;
   childrenStats?: ChildrenStats | null;
   parentId?: string;
+  /** Backend health, shown next to the concurrency slots. */
+  serviceState?: 'loading' | 'ok' | 'error';
 }) {
   if (loading) {
     return (
-      <div className="flex shrink-0 items-center gap-3 px-5 py-2" aria-hidden>
-        <Skeleton className="h-4 w-72" />
+      <div className="mt-3 flex items-center gap-3" aria-hidden>
+        <Skeleton className="h-4 w-72 max-w-full" />
       </div>
     );
   }
@@ -52,18 +59,18 @@ export function StatsLine({
   if (childrenStats) {
     const cs = childrenStats;
     return (
-      <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-5 py-2 text-[13px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5" aria-label="子任务统计">
         <Stat value={cs.total} label="子任务" />
-        <span className="text-border">·</span>
+        <Divider />
         <Stat value={cs.running} label="执行中" className="text-info" />
-        <span className="text-border">·</span>
+        <Divider />
         <Stat value={cs.queued} label="排队" className="text-warning" />
-        <span className="text-border">·</span>
+        <Divider />
         <Stat value={cs.success} label="成功" className="text-success" />
-        <span className="text-border">·</span>
+        <Divider />
         <Stat value={cs.failed} label="失败" className="text-destructive" />
         {parentId ? (
-          <span className="font-mono text-xs text-muted-foreground tabular-nums">
+          <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
             父任务 #{parentId}
           </span>
         ) : null}
@@ -80,19 +87,42 @@ export function StatsLine({
   };
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 px-5 py-2 text-[13px] text-muted-foreground">
+    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5" aria-label="任务统计">
       <Stat value={stats.total} label="任务" />
-      <span className="text-border">·</span>
+      <Divider />
       <Stat value={stats.running} label="同步中" className="text-info" />
-      <span className="text-border">·</span>
+      <Divider />
       <Stat value={stats.queued} label="排队" className="text-warning" />
-      <span className="text-border">·</span>
+      <Divider />
       <Stat value={stats.success} label="成功" className="text-success" />
-      <span className="text-border">·</span>
+      <Divider />
       <Stat value={stats.failed} label="失败" className="text-destructive" />
-      <span className="text-border">·</span>
-      <span className="font-mono text-[13px] tabular-nums">
-        槽位 {concurrency.currently_running}/{concurrency.max_concurrent}
+      <span className="ml-auto flex items-center gap-2 whitespace-nowrap text-xs text-muted-foreground">
+        <span
+          aria-hidden
+          className={cn(
+            'size-1.5 rounded-full',
+            concurrency.currently_running > 0 ? 'bg-info animate-status-pulse' : 'bg-success',
+          )}
+        />
+        <span className="font-mono tabular-nums">
+          槽位 {concurrency.currently_running}/{concurrency.max_concurrent}
+        </span>
+        {serviceState && (
+          <>
+            <span aria-hidden className="text-border">·</span>
+            <span className="flex items-center gap-1.5">
+              <span
+                aria-hidden
+                className={cn(
+                  'size-1.5 rounded-full',
+                  serviceState === 'error' ? 'bg-destructive' : serviceState === 'loading' ? 'bg-warning' : 'bg-success',
+                )}
+              />
+              {serviceState === 'error' ? '服务不可达' : serviceState === 'loading' ? '检查服务…' : '服务正常'}
+            </span>
+          </>
+        )}
       </span>
     </div>
   );

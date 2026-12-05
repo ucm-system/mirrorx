@@ -56,3 +56,16 @@ jobs:
       - name: E2E tests
         working-directory: frontend
         run: npx playwright test
+
+  all-in-one-smoke:
+    name: all-in-one / docker smoke
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and smoke-test final image
+        run: bash scripts/smoke-allinone.sh
+        env:
+          # GitHub runners use the official index instead of the CN mirror default.
+          PIP_INDEX_URL: https://pypi.org/simple

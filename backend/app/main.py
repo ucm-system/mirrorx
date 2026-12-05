@@ -14,7 +14,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from threading import Lock
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -24,6 +24,12 @@ from app.core.errors import MirrorXError
 from app.core.logging import setup_logging
 from app.database import init_db
 from app.scheduler import stop_scheduler
+from app.schemas import (
+    ApiDiscoveryResponse,
+    ApiLinks,
+    HealthResponse,
+    ReadinessResponse,
+)
 
 # ── Logging setup (structured JSON) ────────────────────────────
 
@@ -174,9 +180,40 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="MirrorX",
-    description="Container image sync system powered by skopeo",
+    summary="Container image synchronization powered by skopeo",
+    description="""
+MirrorX creates, queues, schedules and monitors container image sync tasks.
+
+## API workflow
+
+1. Create a once, scheduled, or repo task under `/api/tasks`, or use the
+   simplified `/api/agent/import` endpoint.
+2. Treat creation/queueing success as asynchronous acceptance, not sync completion.
+3. Poll `/api/agent/status/{task_id}` or `/api/tasks/{task_id}` until
+   `last_status` is no longer `queued` or `running`.
+4. Read persisted logs or stream a running task with `text/event-stream`.
+
+The Agent navigation is available at `/llms.txt` and `/llms-full.txt` in the
+web deployment. MirrorX management APIs do not currently authenticate users;
+protect public deployments with a trusted gateway and network policy.
+Registry credentials in `auth.json` are only used for outbound skopeo access.
+""",
     version=settings.APP_VERSION,
     lifespan=lifespan,
+    openapi_tags=[
+        {
+            "name": "sync-tasks",
+            "description": "Task CRUD, queue actions, scheduling, repo children, and logs.",
+        },
+        {
+            "name": "agent-api",
+            "description": "Simplified image import and status polling for automation and AI agents.",
+        },
+        {
+            "name": "system",
+            "description": "Service discovery, liveness, and dependency readiness.",
+        },
+    ],
 )
 
 # ── CORS Configuration (security fix) ──────────────────────────
@@ -190,6 +227,7 @@ app.add_middleware(
     allow_credentials=allow_credentials,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
+    expose_headers=["X-Request-ID", "Retry-After"],
 )
 
 # ── Security Headers Middleware ───────────────────────────────
@@ -204,41 +242,52 @@ async def add_security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
 
-# ── Request ID Middleware ─────────────────────────────────────
-
-@app.middleware("http")
-async def add_request_id(request: Request, call_next):
-    """Add unique request ID for tracing."""
-    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())[:8]
-    response = await call_next(request)
-    response.headers["X-Request-ID"] = request_id
-    return response
-
 # ── Rate Limiting Middleware ──────────────────────────────────
 
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     """Rate limit requests per client IP."""
     # Skip rate limiting for health checks
-    if request.url.path in ("/api/health", "/api/ready" , "/health"):
+    if request.url.path in ("/api/health", "/api/ready", "/health"):
         return await call_next(request)
 
     client_id = request.client.host if request.client else "unknown"
     if not _check_rate_limit(client_id):
-        return Response(
-            content='{"error": {"code": "RATE_LIMITED", "message": "Too many requests"}}',
+        request_id = getattr(request.state, "request_id", "")
+        return JSONResponse(
             status_code=429,
-            media_type="application/json",
-            headers={"X-Request-ID": request.headers.get("X-Request-ID", "")},
+            content={
+                "error": {
+                    "code": "RATE_LIMITED",
+                    "message": "Too many requests",
+                    "details": {},
+                },
+                "request_id": request_id,
+            },
+            headers={"X-Request-ID": request_id, "Retry-After": "60"},
         )
     return await call_next(request)
+
+
+# ── Request ID Middleware ─────────────────────────────────────
+
+# Registered last so it is the outermost middleware: rate-limit and error
+# responses can then use the same generated/caller-provided ID.
+@app.middleware("http")
+async def add_request_id(request: Request, call_next):
+    """Propagate one request ID through state, response body, and headers."""
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
 
 # ── Global Exception Handlers ─────────────────────────────────
 
 @app.exception_handler(MirrorXError)
 async def mirrorx_exception_handler(request: Request, exc: MirrorXError):
     """Handle all MirrorX domain errors with consistent response format."""
-    request_id = request.headers.get("X-Request-ID", "")
+    request_id = getattr(request.state, "request_id", request.headers.get("X-Request-ID", ""))
     return JSONResponse(
         status_code=exc.status_code,
         content={
@@ -255,7 +304,7 @@ async def mirrorx_exception_handler(request: Request, exc: MirrorXError):
 @app.exception_handler(Exception)
 async def generic_exception_handler(request: Request, exc: Exception):
     """Handle unexpected errors with safe generic response."""
-    request_id = request.headers.get("X-Request-ID", "")
+    request_id = getattr(request.state, "request_id", request.headers.get("X-Request-ID", ""))
     logging.exception("Unexpected error: %s", exc)
     return JSONResponse(
         status_code=500,
@@ -278,19 +327,43 @@ app.include_router(tasks_router, prefix="/api")
 app.include_router(agent_router, prefix="/api")
 
 
-@app.get("/api/health")
+@app.get(
+    "/api",
+    response_model=ApiDiscoveryResponse,
+    tags=["system"],
+    summary="Discover MirrorX API and Agent documentation",
+)
+def api_discovery():
+    """Return stable, deployment-relative links for humans and agents."""
+    return ApiDiscoveryResponse(version=settings.APP_VERSION, links=ApiLinks())
+
+
+@app.get("/api/health", response_model=HealthResponse, tags=["system"])
 async def health_check_api():
     """Health check endpoint for Kubernetes liveness probes."""
-    return {"status": "ok", "version": settings.APP_VERSION}
+    return {
+        "status": "ok",
+        "version": settings.APP_VERSION,
+        "default_target_registry": settings.DEFAULT_TARGET_REGISTRY,
+    }
 
-@app.get("/health")
+@app.get("/health", response_model=HealthResponse, tags=["system"])
 async def health_check_root():
     """Health check endpoint for Kubernetes liveness probes."""
-    return {"status": "ok", "version": settings.APP_VERSION}
+    return {
+        "status": "ok",
+        "version": settings.APP_VERSION,
+        "default_target_registry": settings.DEFAULT_TARGET_REGISTRY,
+    }
 
 
-@app.get("/api/ready")
-async def readiness_check():
+@app.get(
+    "/api/ready",
+    response_model=ReadinessResponse,
+    tags=["system"],
+    responses={503: {"model": ReadinessResponse, "description": "One or more dependencies are not ready"}},
+)
+def readiness_check():
     """Readiness check endpoint for Kubernetes readiness probes.
 
     Checks:
@@ -317,7 +390,6 @@ async def readiness_check():
         checks["scheduler"] = {"status": "failed", "error": str(exc)}
 
     # Check skopeo (version probed once at startup; "unknown" before that)
-    import shutil
     from app.sync_engine import _skopeo_version_cache
     skopeo_path = shutil.which(settings.SKOPEO_PATH)
     checks["skopeo"] = {

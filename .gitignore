@@ -38,7 +38,8 @@ backend/data/
 
 # ── Local tooling / process dirs ─────────────────────────────
 .agents/
-.zcode/
+.zcode/*
+!.zcode/skills/
 .claude/
 .oil-ui/
 shots/

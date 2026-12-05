@@ -24,7 +24,7 @@ export function fmtCompact(dateStr: string | null | undefined): string {
   return `${d.getFullYear()}-${md} ${hm}`;
 }
 
-/** 执行耗时：s / m s / h m；缺数据返回 —。 */
+/** 执行耗时：s / m s / h m；缺数据返回 —。秒位恒补零（如 5m00s）。 */
 export function fmtDuration(
   startedAt: string | null | undefined,
   finishedAt: string | null | undefined,
@@ -40,4 +40,46 @@ export function fmtDuration(
   const h = Math.floor(m / 60);
   const rm = m % 60;
   return `${h}h${pad(rm)}m`;
+}
+
+/** 字节数紧凑格式：B / KB / MB / GB / TB。 */
+export function formatBytes(bytes: number | null | undefined): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const text = unit === 0 || value >= 100 ? Math.round(value).toString() : value.toFixed(1);
+  return `${text} ${units[unit]}`;
+}
+
+/**
+ * ETA 估算：层数比例 × 已耗时外推剩余时间。
+ * skopeo 非 TTY 输出只暴露"层已开始"，进度本身是估算值，因此调用方需带"约"。
+ * 返回紧凑格式（如 "2m30s" / ">30m" / "估算中…"），供行内固定宽度槽位使用。
+ */
+export function formatEta(
+  percent: number,
+  startedAt: string | null | undefined,
+): string {
+  if (!startedAt || percent <= 0) return '估算中…';
+  const elapsedMs = Date.now() - new Date(startedAt).getTime();
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return '估算中…';
+  const remainingSec = Math.round((elapsedMs / 1000 / percent) * (100 - percent));
+  if (remainingSec > 30 * 60) return '>30m';
+  return formatSeconds(remainingSec);
+}
+
+function formatSeconds(totalSeconds: number): string {
+  const s = Math.max(1, Math.round(totalSeconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rs = s % 60;
+  if (m < 60) return rs > 0 ? `${m}m${pad(rs)}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm > 0 ? `${h}h${pad(rm)}m` : `${h}h`;
 }

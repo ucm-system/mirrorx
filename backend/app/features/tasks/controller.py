@@ -6,6 +6,7 @@ Business logic is delegated to TaskService.
 
 import json
 import logging
+from typing import Union
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
@@ -21,17 +22,30 @@ from app.features.tasks.schemas import (
     BatchTaskCreate,
     BatchTaskResponse,
     ChildrenStats,
+    CronDescriptionResponse,
     LogResponse,
     PaginatedTasks,
+    StatsResponse,
+    SyncProgress,
     TaskResponse,
     TaskCreate,
     TaskUpdate,
 )
 from app.scheduler import get_cron_description, _validate_cron
-from app.execution import get_stream_buffer, _stream_buffers, _stream_lock
+from app.execution import get_stream_buffer, get_sync_progress, _stream_buffers, _stream_lock
+from app.schemas import ERROR_RESPONSES
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/tasks", tags=["sync-tasks"])
+router = APIRouter(prefix="/tasks", tags=["sync-tasks"], responses=ERROR_RESPONSES)
+
+
+def _attach_sync_progress(response: TaskResponse) -> TaskResponse:
+    """Attach best-effort layer progress to running tasks (pure memory read)."""
+    if response.last_status == "running":
+        progress = get_sync_progress(response.id)
+        if progress:
+            response.sync_progress = SyncProgress(**progress)
+    return response
 
 
 # ── Dependency Injection ───────────────────────────────────────
@@ -45,7 +59,7 @@ def get_task_service(db: Session = Depends(get_db)) -> TaskService:
 # ── CRUD ──────────────────────────────────────────────────────
 
 
-@router.get("/stats")
+@router.get("/stats", response_model=StatsResponse, summary="Get task counts and execution capacity")
 def get_task_stats(service: TaskService = Depends(get_task_service)):
     """Get global task statistics.
 
@@ -124,7 +138,7 @@ def list_tasks(
         resp = TaskResponse.model_validate(t)
         if t.id in children_map:
             resp.children_stats = ChildrenStats(**children_map[t.id])
-        responses.append(resp)
+        responses.append(_attach_sync_progress(resp))
     return PaginatedTasks(items=responses, total=total, skip=skip, limit=limit)
 
 
@@ -132,15 +146,14 @@ def list_tasks(
 def get_task(task_id: int, service: TaskService = Depends(get_task_service)):
     """Get a single sync task by ID."""
     task = service.get_task(task_id)
+    resp = TaskResponse.model_validate(task)
     # Repo parents also carry child progress so the children view (parent_id filter)
     # can show per-parent stats instead of the global ones.
     if task.task_type == "repo" and task.parent_id is None:
         children_map = service.repo.get_children_counts([task.id])
         if task.id in children_map:
-            resp = TaskResponse.model_validate(task)
             resp.children_stats = ChildrenStats(**children_map[task.id])
-            return resp
-    return task
+    return _attach_sync_progress(resp)
 
 
 @router.put("/{task_id}", response_model=TaskResponse)
@@ -246,16 +259,35 @@ def resume_task(task_id: int, service: TaskService = Depends(get_task_service)):
 # ── Batch ─────────────────────────────────────────────────────
 
 
-@router.post("/batch-run", response_model=ActionResponse)
-def batch_run_tasks(service: TaskService = Depends(get_task_service)):
-    """Queue all active tasks for execution.
+@router.post(
+    "/batch-run",
+    response_model=Union[ActionResponse, BatchActionResponse],
+    summary="Queue tasks for execution (all eligible, or selected ids)",
+)
+def batch_run_tasks(
+    batch: BatchActionRequest | None = None,
+    service: TaskService = Depends(get_task_service),
+):
+    """Queue tasks for execution.
 
-    Sets all active tasks to 'queued' status. The queue runner
-    picks them up one by one, respecting the 3-slot concurrency limit.
-    No limit on batch size - just DB status updates.
+    Without a request body: queues all eligible active tasks (skips already
+    queued/running tasks and succeeded one-time tasks).
+
+    With ``{"ids": [...]}``: queues exactly the selected tasks and returns
+    per-item results, matching batch-delete/batch-cancel semantics.
     """
-    count = service.batch_run_tasks()
-    return ActionResponse(message=f"Queued {count} tasks for execution", task_id=None)
+    result = service.batch_run_tasks(batch.ids if batch is not None else None)
+    if batch is None:
+        return ActionResponse(
+            message=f"Queued {result['succeeded']} tasks for execution",
+            task_id=None,
+        )
+    return BatchActionResponse(
+        total=result["total"],
+        succeeded=result["succeeded"],
+        failed=result["failed"],
+        results=[BatchActionResult(**r) for r in result["results"]],
+    )
 
 
 # ── Logs ──────────────────────────────────────────────────────
@@ -281,7 +313,21 @@ def _task_exists_and_not_running(task_id: int) -> bool:
         db.close()
 
 
-@router.get("/{task_id}/logs/stream")
+@router.get(
+    "/{task_id}/logs/stream",
+    responses={
+        200: {
+            "description": "SSE stream of output lines followed by a done event",
+            "content": {
+                "text/event-stream": {
+                    "schema": {"type": "string"},
+                    "example": 'data: {"line":"Copying blob sha256:…","task_id":1}\n\n'
+                               'data: {"done":true,"task_id":1}\n\n',
+                }
+            },
+        }
+    },
+)
 async def stream_logs(task_id: int, service: TaskService = Depends(get_task_service)):
     """Server-Sent Events: stream real-time sync output for a task.
 
@@ -330,8 +376,15 @@ async def stream_logs(task_id: int, service: TaskService = Depends(get_task_serv
                 pending_lines = [buf[i] for i in range(last_idx, len(buf))]
 
             # ── Serialize and send OUTSIDE the lock (yield points) ──
-            for line in pending_lines:
-                data = json.dumps({"line": line, "task_id": task_id})
+            # get_sync_progress is a tiny in-memory read under its own lock;
+            # progress rides on the last pending line so the UI tracks layer
+            # starts without a separate polling endpoint.
+            progress = get_sync_progress(task_id)
+            for index, line in enumerate(pending_lines):
+                event: dict = {"line": line, "task_id": task_id}
+                if progress is not None and index == len(pending_lines) - 1:
+                    event["progress"] = progress
+                data = json.dumps(event)
                 yield f"data: {data}\n\n"
             if pending_lines:
                 logger.debug("SSE sent %d lines for task %d", len(pending_lines), task_id)
@@ -385,8 +438,8 @@ def get_task_logs(
 # ── Cron description ──────────────────────────────────────────
 
 
-@router.get("/cron/describe")
-def describe_cron(expr: str = Query(..., min_length=1, description="Cron expression")):
+@router.get("/cron/describe", response_model=CronDescriptionResponse)
+def describe_cron(expr: str = Query(..., min_length=1, description="Five-field cron expression in Asia/Shanghai time")):
     """Return a human-readable description of a cron expression."""
     if not _validate_cron(expr):
         from app.core.errors import InvalidCronError

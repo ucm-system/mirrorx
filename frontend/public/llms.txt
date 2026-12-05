@@ -1,0 +1,29 @@
+# MirrorX
+
+> Container image synchronization powered by skopeo, with queued, scheduled, and repository-wide tasks.
+
+MirrorX exposes an unauthenticated management API. Deploy it only behind a trusted gateway and network policy. Registry authentication and management-API authentication are separate concerns.
+
+## Agent guide
+
+- [Complete Agent and API guide](/llms-full.txt): the canonical, complete operational guide for automation. Read this before creating or running tasks.
+- [API discovery](/api): service version and deployment-relative documentation links.
+
+## API references
+
+- [OpenAPI schema](/openapi.json): machine-readable request and response schemas.
+- [Swagger UI](/docs): interactive API explorer.
+- [ReDoc](/redoc): readable API reference.
+- [Agent health and capacity](/api/agent/health): default target, concurrency, running count, and queued count.
+- [Liveness](/api/health): process health.
+- [Readiness](/api/ready): database, scheduler, and skopeo checks.
+
+## Project documentation
+
+- [Repository README](https://github.com/ucm-system/mirrorx/blob/main/README.md): installation and quick start.
+- [Documentation index](https://github.com/ucm-system/mirrorx/blob/main/docs/README.md): current architecture, reliability, and historical-requirements navigation.
+- [System design](https://github.com/ucm-system/mirrorx/blob/main/docs/DESIGN.md): architecture and execution model.
+- [Reliability guide](https://github.com/ucm-system/mirrorx/blob/main/docs/RELIABILITY.md): timeouts, retries, proxies, and failure modes.
+- [curl examples](https://github.com/ucm-system/mirrorx/blob/main/examples/curl-examples.sh): runnable request examples.
+
+The paths returned by `/api` are deployment-relative. In the all-in-one container they share the exposed web origin. In split local development, backend/API documentation is normally at `http://localhost:8000`, while the static llms files are served by Vite at `http://localhost:3000`.

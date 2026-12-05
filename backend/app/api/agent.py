@@ -6,44 +6,68 @@ for automated workflows.
 """
 
 import logging
+from datetime import datetime
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Body
+
+from fastapi import APIRouter, Depends, Body
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.features.tasks.service import TaskService
 from app.features.tasks.schemas import TaskCreate
+from app.schemas import ERROR_RESPONSES
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/agent", tags=["agent-api"])
+router = APIRouter(prefix="/agent", tags=["agent-api"], responses=ERROR_RESPONSES)
 
 
 # ── Request/Response Models ─────────────────────────────────────
 
 
 class AgentImportRequest(BaseModel):
-    """Request model for agent-driven image import.
-
-    Designed for simplicity - agents only need to provide source images.
-    All other settings have sensible defaults.
-    """
+    """Request model for agent-driven image import."""
 
     images: List[str] = Field(
         ...,
-        description="List of source image references to sync",
+        description="Source image references to create as one-time tasks",
         min_length=1,
-        examples=["docker.io/library/nginx:latest", "docker.io/library/redis:alpine"]
+        max_length=100,
+        examples=[["docker.io/library/nginx:latest", "docker.io/library/redis:alpine"]],
     )
     target_registry: Optional[str] = Field(
         None,
-        description="Target registry base URL (optional, uses default if not provided)",
-        examples=["registry.example.com/your-project"]
+        description=(
+            "Target registry/namespace prefix. Explicitly set this in production; "
+            "the fallback is the placeholder registry.example.com/your-project."
+        ),
+        examples=["registry.example.com/your-project"],
     )
     execute: bool = Field(
         True,
-        description="Whether to execute sync immediately after creation"
+        description=(
+            "true queues each active task once; false creates active tasks without "
+            "queueing them. Queueing is asynchronous and does not mean sync completed."
+        ),
     )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "images": ["docker.io/library/nginx:latest"],
+                    "target_registry": "registry.example.com/your-project",
+                    "execute": True,
+                },
+                {
+                    "images": ["docker.io/library/redis:alpine"],
+                    "target_registry": "registry.example.com/your-project",
+                    "execute": False,
+                },
+            ]
+        }
+    }
 
 
 class AgentImportResult(BaseModel):
@@ -52,7 +76,8 @@ class AgentImportResult(BaseModel):
     source_image: str
     target_image: str
     task_id: Optional[int] = None
-    success: bool
+    success: bool = Field(description="Whether the task was created successfully")
+    queued: bool = Field(description="Whether the new task was queued for execution")
     error: Optional[str] = None
 
 
@@ -66,10 +91,37 @@ class AgentImportResponse(BaseModel):
     message: str = Field(description="Human-readable summary")
 
 
+class AgentStatusResponse(BaseModel):
+    task_id: int
+    source_image: str
+    target_image: str
+    status: str = Field(description="Task lifecycle: active, paused, or completed")
+    last_status: Optional[str] = Field(
+        description="Poll until this is not queued or running; empty means not run yet"
+    )
+    last_run_time: Optional[datetime]
+    is_running: bool
+
+
+class AgentConcurrency(BaseModel):
+    max_concurrent: int
+    currently_running: int
+    queued_tasks: int
+    slots_available: int
+
+
+class AgentHealthResponse(BaseModel):
+    service: str
+    version: str
+    default_target_registry: str
+    status: str
+    concurrency: AgentConcurrency
+
+
 # ── Default Settings ────────────────────────────────────────────
 
 
-DEFAULT_TARGET_REGISTRY = "registry.example.com/your-project"
+DEFAULT_TARGET_REGISTRY = settings.DEFAULT_TARGET_REGISTRY
 
 
 def extract_image_name(source_image: str) -> str:
@@ -97,24 +149,31 @@ def generate_target_image(source_image: str, target_registry: str) -> str:
 # ── API Endpoints ───────────────────────────────────────────────
 
 
-@router.post("/import", response_model=AgentImportResponse)
-async def agent_import_images(
+@router.post(
+    "/import",
+    response_model=AgentImportResponse,
+    summary="Create one-time sync tasks from image references",
+)
+def agent_import_images(
     request: AgentImportRequest = Body(...),
     db: Session = Depends(get_db),
 ):
-    """Import images with minimal configuration.
+    """Create and optionally queue one-time tasks with minimal configuration.
 
     **Designed for AI Agents:**
-    - Simple request: just provide source images
-    - Sensible defaults: single-run tasks, TLS skip, immediate execution
-    - Batch support: import multiple images in one call
-    - Clear results: detailed success/failure for each image
+    - Simple request: provide source images and an explicit target prefix
+    - Batch support: create up to 100 tasks in one call
+    - Clear results: creation and queueing outcomes for each image
 
     **Default Settings:**
-    - Task type: once (manual trigger)
-    - TLS verify: skipped for both source and destination
-    - Target registry: registry.example.com/your-project (can override)
-    - Execution: immediate (can disable with execute=false)
+    - Task type: once
+    - TLS verify: skipped for both source and destination (security-sensitive)
+    - Target registry: registry.example.com/your-project (placeholder; override it)
+    - Execution: queued asynchronously when execute=true
+
+    A successful result means the task was created (and optionally queued),
+    not that the image has finished syncing. Poll ``/api/agent/status/{task_id}``
+    until ``last_status`` is success, failed, cancelled, or completed.
 
     **Usage Example:**
     ```json
@@ -152,12 +211,9 @@ async def agent_import_images(
                 schedule=None,
             )
 
-            # Create task
-            task = service.create_task(task_create)
-
-            # Execute immediately if requested
-            if request.execute:
-                service.run_task(task.id)
+            # Creation owns the one-time queue transition. Calling run_task
+            # afterwards would reject the task as already queued.
+            task = service.create_task(task_create, enqueue_once=request.execute)
 
             results.append(
                 AgentImportResult(
@@ -165,6 +221,7 @@ async def agent_import_images(
                     target_image=target_image,
                     task_id=task.id,
                     success=True,
+                    queued=request.execute,
                     error=None,
                 )
             )
@@ -178,7 +235,7 @@ async def agent_import_images(
             # Try to generate target for error reporting
             try:
                 target_image = generate_target_image(source_image, target_registry)
-            except:
+            except Exception:
                 target_image = f"{target_registry}/unknown"
 
             results.append(
@@ -187,18 +244,23 @@ async def agent_import_images(
                     target_image=target_image,
                     task_id=None,
                     success=False,
+                    queued=False,
                     error=error_msg,
                 )
             )
             failed_count += 1
 
-    # Generate summary message
+    # Generate summary message. Success is task creation, not sync completion.
+    action = "created and queued" if request.execute else "created without queueing"
     if failed_count == 0:
-        message = f"Successfully imported {success_count} images"
+        message = f"Successfully {action} {success_count} images"
     elif success_count == 0:
         message = f"All {failed_count} imports failed"
     else:
-        message = f"Imported {success_count}/{request.images.__len__()} images ({failed_count} failed)"
+        message = (
+            f"Successfully {action} {success_count}/{len(request.images)} images "
+            f"({failed_count} failed)"
+        )
 
     return AgentImportResponse(
         total=len(request.images),
@@ -209,8 +271,12 @@ async def agent_import_images(
     )
 
 
-@router.get("/status/{task_id}")
-async def agent_check_status(
+@router.get(
+    "/status/{task_id}",
+    response_model=AgentStatusResponse,
+    summary="Get task lifecycle and latest execution state",
+)
+def agent_check_status(
     task_id: int,
     db: Session = Depends(get_db),
 ):
@@ -233,7 +299,11 @@ async def agent_check_status(
     }
 
 
-@router.get("/health")
+@router.get(
+    "/health",
+    response_model=AgentHealthResponse,
+    summary="Get Agent API version and execution capacity",
+)
 async def agent_health_check():
     """Health check endpoint for Agent integration.
 
@@ -243,7 +313,7 @@ async def agent_health_check():
 
     return {
         "service": "MirrorX Agent API",
-        "version": "1.0",
+        "version": settings.APP_VERSION,
         "default_target_registry": DEFAULT_TARGET_REGISTRY,
         "status": "healthy",
         "concurrency": {

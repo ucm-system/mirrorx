@@ -119,6 +119,8 @@ spec:
         env:
         - name: REGISTRY_AUTH_FILE
           value: /etc/skopeo/auth.json
+        - name: DEFAULT_TARGET_REGISTRY
+          value: registry.example.com/your-project
         volumeMounts:
         - name: data
           mountPath: /app/data
@@ -145,7 +147,7 @@ spec:
           failureThreshold: 3
         readinessProbe:
           httpGet:
-            path: /health
+            path: /api/ready
             port: 80
           initialDelaySeconds: 10
           periodSeconds: 10

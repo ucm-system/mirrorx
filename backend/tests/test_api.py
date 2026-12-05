@@ -55,6 +55,25 @@ class TestTaskCRUD:
         assert data["total"] == 2
         assert len(data["items"]) == 2
 
+    def test_search_includes_repo_source_and_target(self, client):
+        created = client.post("/api/tasks", json={
+            "source_repo": "quay.io/ascend/vllm-ascend",
+            "target_repo": "registry.example.com/team/vllm-ascend",
+            "task_type": "repo",
+            "repo_scope": "image",
+            "status": "active",
+            "schedule": "0 2 * * *",
+        })
+        assert created.status_code == 201
+
+        for term in ("ascend/vllm", "registry.example.com/team"):
+            resp = client.get("/api/tasks", params={"search": term})
+            assert resp.status_code == 200
+            assert resp.json()["total"] == 1
+            assert resp.json()["items"][0]["id"] == created.json()["id"]
+
+        assert client.get("/api/tasks", params={"search": "missing-repo"}).json()["total"] == 0
+
     def test_get_task(self, client, sample_task_payload):
         create_resp = client.post("/api/tasks", json=sample_task_payload)
         task_id = create_resp.json()["id"]

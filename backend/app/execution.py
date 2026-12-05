@@ -11,14 +11,16 @@ by the queue runner when slots become available.
 import asyncio
 import concurrent.futures
 import logging
+import re
 import threading
+import time
 from collections import deque
 from datetime import datetime, timezone
 
 from app.config import settings
 from app.database import SessionLocal
 from app.models import SyncLog, SyncTask
-from app.sync_engine import sync_image
+from app.sync_engine import inspect_image_metadata, sync_image
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +197,44 @@ def clear_stream_buffer(task_id: int) -> None:
         _stream_buffers.pop(task_id, None)
 
 
+# ── Sync Progress (best-effort, layer-count based) ────────────────
+
+# In-memory progress for running tasks: {task_id: {...}}. Populated from a
+# best-effort `skopeo inspect` probe plus "Copying blob" output lines. A
+# missing entry (probe failed, repo-parent dispatch) means "no progress UI".
+_sync_progress: dict[int, dict] = {}
+
+# skopeo's non-TTY copy output announces every layer it starts:
+#   "Copying blob sha256:<digest>"
+# Retries and multi-arch copies re-print the same lines, so progress must be
+# counted per distinct digest, not per line.
+_COPYING_BLOB_RE = re.compile(r"Copying blob sha256:([0-9a-fA-F]{2,64})")
+
+
+def get_sync_progress(task_id: int) -> dict | None:
+    """Snapshot of best-effort layer progress for a running sync.
+
+    Progress is an ESTIMATE: skopeo's non-TTY output only reveals which
+    layers have started copying, so percent = started/total layers. The UI
+    must present any ETA derived from this as approximate.
+    """
+    with _state_lock:
+        progress = _sync_progress.get(task_id)
+        if not progress:
+            return None
+        total = progress["layers_total"]
+        if total <= 0:
+            return None
+        done = len(progress["started_digests"])
+        return {
+            "percent": min(99, round(done / total * 100)),
+            "layers_total": total,
+            "layers_done": done,
+            "size_bytes": progress["size_bytes"],
+            "architectures": list(progress["architectures"]),
+        }
+
+
 async def execute_sync(task_id: int, on_output=None, force: bool = False, pre_started: bool = False) -> None:
     """Execute a single sync operation with concurrency control.
 
@@ -297,7 +337,13 @@ async def _execute_locked(task_id: int, on_output=None, force: bool = False, pre
             db.commit()
 
             def _output_cb(line: str) -> None:
-                """Append to stream buffer and call external callback."""
+                """Track layer progress, append to stream buffer, call callback."""
+                match = _COPYING_BLOB_RE.search(line)
+                if match:
+                    with _state_lock:
+                        progress = _sync_progress.get(task_id)
+                        if progress is not None:
+                            progress["started_digests"].add(match.group(1).lower())
                 with _stream_lock:
                     buf = _stream_buffers.get(task_id)
                     if buf is not None:
@@ -309,6 +355,30 @@ async def _execute_locked(task_id: int, on_output=None, force: bool = False, pre
 
             # Create stream buffer before starting
             create_stream_buffer(task_id)
+
+            # Best-effort metadata probe for the progress UI. Runs before the
+            # copy so the denominator (layer count) is known early. Failure
+            # (unknown registry, timeout, non-JSON) simply means no progress
+            # display; CancelledError propagates untouched.
+            try:
+                metadata = await inspect_image_metadata(
+                    task.source_image,
+                    tls_verify=task.src_tls_verify,
+                )
+            except Exception:
+                logger.debug("Metadata probe failed for task %d", task_id, exc_info=True)
+                metadata = None
+            if metadata:
+                _sync_progress[task_id] = {
+                    **metadata,
+                    "started_digests": set(),
+                    "started_at": time.monotonic(),
+                }
+                logger.info(
+                    "Task %d progress tracking: %d layers, %d bytes, %s",
+                    task_id, metadata["layers_total"], metadata["size_bytes"],
+                    ",".join(metadata["architectures"]) or "unknown arch",
+                )
 
             result = await sync_image(
                 source=task.source_image,
@@ -359,6 +429,8 @@ async def _execute_locked(task_id: int, on_output=None, force: bool = False, pre
         finally:
             # Always clean up resources
             clear_stream_buffer(task_id)
+            with _state_lock:
+                _sync_progress.pop(task_id, None)
             db.close()
 
             # ── Release Slot ───────────────────────────────────────

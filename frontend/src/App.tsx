@@ -3,6 +3,8 @@ import { toast } from 'sonner';
 
 import { AppFooter } from '@/components/AppFooter';
 import { CommandBar } from '@/components/CommandBar';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { Live2dPet } from '@/components/Live2dPet';
 import { StatsLine } from '@/components/StatsLine';
 import { TaskFormDialog } from '@/components/TaskFormDialog';
 import { TaskInspector } from '@/components/TaskInspector';
@@ -23,6 +25,15 @@ import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import type { BatchActionResponse, SyncTask, TaskFilters } from '@/types';
 
 export default function App() {
+  // 看板娘偏好（页脚 🐟 按钮 / Shift+L 切换；写入 localStorage 持久化）
+  const [live2dOn, setLive2dOn] = useState(() => localStorage.getItem('mirrorx-live2d') !== '0');
+  const toggleLive2d = useCallback(() => {
+    setLive2dOn((value) => {
+      const next = !value;
+      localStorage.setItem('mirrorx-live2d', next ? '1' : '0');
+      return next;
+    });
+  }, []);
   const [filters, setFilters] = useState<TaskFilters>({
     search: '',
     result: '',
@@ -37,9 +48,16 @@ export default function App() {
   const [editTask, setEditTask] = useState<SyncTask | null>(null);
   const [pending, setPending] = useState<{
     batch?: boolean;
-    batchRun?: boolean;
     children?: boolean;
   }>({});
+  const [confirmation, setConfirmation] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    destructive?: boolean;
+    action: () => Promise<void>;
+  } | null>(null);
+  const [confirmPending, setConfirmPending] = useState(false);
 
   // ── 抽屉模型：仅显式动作开合（点击行 / enter 打开；× / esc 关闭）──
   const [pinned, setPinned] = useState(false);
@@ -47,6 +65,7 @@ export default function App() {
   const searchRef = useRef<HTMLInputElement | null>(null);
   const terminalRef = useRef<HTMLDivElement | null>(null);
   const entrancePlayedRef = useRef(false);
+  const lastSuccessfulListsRef = useRef(new Map<string, { items: SyncTask[]; total: number }>());
 
   // 搜索 300ms 防抖；其余过滤条件即时生效
   const debouncedSearch = useDebouncedValue(filters.search, 300);
@@ -65,12 +84,17 @@ export default function App() {
     [page, pageSize, debouncedSearch, filters.result, filters.taskType, parentId],
   );
 
-  const tasksQuery = useTasks(listParams);
   const statsQuery = useStats();
+  const hasGlobalActiveWork = Boolean(
+    statsQuery.data && (statsQuery.data.running > 0 || statsQuery.data.queued > 0),
+  );
+  const tasksQuery = useTasks(listParams, hasGlobalActiveWork);
   const healthQuery = useHealth();
 
-  const tasks = tasksQuery.data?.items ?? [];
-  const total = tasksQuery.data?.total ?? 0;
+  const listCacheKey = JSON.stringify(listParams);
+  const staleList = tasksQuery.error ? lastSuccessfulListsRef.current.get(listCacheKey) : undefined;
+  const tasks = tasksQuery.data?.items ?? staleList?.items ?? [];
+  const total = tasksQuery.data?.total ?? staleList?.total ?? 0;
   const loading = tasksQuery.isLoading;
   const pageLoading = tasksQuery.isFetching && !tasksQuery.isLoading;
   const error = tasksQuery.error
@@ -79,9 +103,26 @@ export default function App() {
       : '加载任务列表失败'
     : null;
 
+  useEffect(() => {
+    if (tasksQuery.isSuccess && !tasksQuery.isPlaceholderData && tasksQuery.data) {
+      const cache = lastSuccessfulListsRef.current;
+      if (!cache.has(listCacheKey) && cache.size >= 20) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
+      cache.set(listCacheKey, {
+        items: tasksQuery.data.items,
+        total: tasksQuery.data.total,
+      });
+    }
+  }, [tasksQuery.isSuccess, tasksQuery.isPlaceholderData, tasksQuery.data, listCacheKey]);
+
   const selectedTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
   // 子任务视图的检查器/计数条切父任务 children_stats 模式（详情接口为 repo 父任务附带）
-  const parentDetailQuery = useTask(isChildrenView ? parentId ?? null : null);
+  const parentDetailQuery = useTask(
+    isChildrenView ? parentId ?? null : null,
+    isChildrenView && tasks.some((task) => ['queued', 'running'].includes(task.last_status)),
+  );
   const parentStats = parentDetailQuery.data?.children_stats ?? null;
 
   // ── 抽屉内容：跟随选中行；关闭动画期间保留最后内容避免空白 ──────
@@ -159,6 +200,11 @@ export default function App() {
     });
   }
 
+  function toggleSelectAll() {
+    const allSelected = tasks.length > 0 && tasks.every((task) => selectedIds.has(task.id));
+    setSelectedIds(allSelected ? new Set() : new Set(tasks.map((task) => task.id)));
+  }
+
   // ── 键盘：⌘K 聚焦搜索；j/k 或 ↑↓ 移动选中（抽屉开着则内容跟随，
   // 关着只移动不打开）；enter 打开抽屉/聚焦输出；esc 关闭抽屉 ──────
   const moveSelection = useCallback(
@@ -166,7 +212,11 @@ export default function App() {
       if (tasks.length === 0) return;
       const index = tasks.findIndex((t) => t.id === selectedTaskId);
       const next = Math.min(tasks.length - 1, Math.max(0, (index === -1 ? 0 : index) + delta));
-      setSelectedTaskId(tasks[next].id);
+      const nextId = tasks[next].id;
+      setSelectedTaskId(nextId);
+      requestAnimationFrame(() => {
+        document.querySelector(`[data-task-id="${nextId}"]`)?.scrollIntoView({ block: 'nearest' });
+      });
     },
     [tasks, selectedTaskId],
   );
@@ -184,6 +234,7 @@ export default function App() {
       if (target.closest('[data-slot="task-drawer"]')) return;
       if (target.closest('[role="row"]')) return;
       if (target.closest('[data-batch-bar]')) return;
+      if (target.closest('[role="dialog"], [role="menu"], [data-slot="select-content"]')) return;
       setPinned(false);
     }
     document.addEventListener('pointerdown', onPointerDown, true);
@@ -193,23 +244,35 @@ export default function App() {
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
-      const inField =
-        !!target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
-      const inDialog = !!target?.closest('[role="dialog"]');
+      if (e.defaultPrevented) return;
+      const inOverlay = !!target?.closest(
+        '[role="dialog"], [role="menu"], [data-slot="select-content"]',
+      );
+      const inInteractive = !!target?.closest(
+        'input, textarea, select, button, [role="dialog"], [role="menu"], ' +
+          '[role="tablist"], [data-terminal], [contenteditable="true"]',
+      );
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         searchRef.current?.focus();
         return;
       }
-      if (inField || inDialog || createOpen || editTask) return;
-      if (e.key === 'Escape') {
-        if (pinned) closeDrawer();
-      } else if (e.key === 'j' || e.key === 'ArrowDown') {
+      if (createOpen || editTask) return;
+      if (e.key === 'Escape' && pinned && !inOverlay) {
+        e.preventDefault();
+        closeDrawer();
+        return;
+      }
+      // Shift+L：输入框内不触发（避免打大写 L 误切），按钮聚焦时仍然生效
+      const inField = !!target?.closest('input, textarea, select, [contenteditable="true"]');
+      if (e.shiftKey && e.key.toUpperCase() === 'L' && !inField && !inOverlay) {
+        e.preventDefault();
+        toggleLive2d();
+        return;
+      }
+      if (inInteractive) return;
+      if (e.key === 'j' || e.key === 'ArrowDown') {
         e.preventDefault();
         moveSelection(1);
       } else if (e.key === 'k' || e.key === 'ArrowUp') {
@@ -227,7 +290,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [moveSelection, createOpen, editTask, pinned, closeDrawer]);
+  }, [moveSelection, createOpen, editTask, pinned, closeDrawer, toggleLive2d]);
 
   function handleRowClick(id: number) {
     setSelectedTaskId(id);
@@ -236,8 +299,8 @@ export default function App() {
 
   // ── 批量 / 子任务操作 ────────────────────────────────────────
 
-  const batchRunMutation = useBatchRun();
   const batchDeleteMutation = useBatchDelete();
+  const batchRunMutation = useBatchRun();
   const batchCancelMutation = useBatchCancel();
   const cancelChildrenMutation = useCancelAllChildren();
   const deleteChildrenMutation = useDeleteAllChildren();
@@ -249,47 +312,75 @@ export default function App() {
     }`;
   }
 
-  async function handleBatchDelete() {
-    const ids = [...selectedIds];
-    if (!confirm(`确定删除 ${ids.length} 个任务？仓库同步父任务会级联删除其子任务。`)) return;
-    setPending((p) => ({ ...p, batch: true }));
+  async function handleConfirm() {
+    if (!confirmation) return;
+    setConfirmPending(true);
     try {
-      const result = await batchDeleteMutation.mutateAsync(ids);
-      if (result.failed > 0) toast.error(formatBatchResult(result, '删除'));
-      else toast.success(formatBatchResult(result, '删除'));
-      setSelectedIds(new Set());
+      await confirmation.action();
+      setConfirmation(null);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '批量删除失败');
+      toast.error(err instanceof Error ? err.message : '操作失败');
     } finally {
-      setPending((p) => ({ ...p, batch: false }));
+      setConfirmPending(false);
     }
   }
 
-  async function handleBatchCancel() {
+  function handleBatchDelete() {
     const ids = [...selectedIds];
-    if (!confirm(`确定取消 ${ids.length} 个任务？`)) return;
-    setPending((p) => ({ ...p, batch: true }));
-    try {
-      const result = await batchCancelMutation.mutateAsync(ids);
-      if (result.failed > 0) toast.error(formatBatchResult(result, '取消'));
-      else toast.success(formatBatchResult(result, '取消'));
-      setSelectedIds(new Set());
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '批量取消失败');
-    } finally {
-      setPending((p) => ({ ...p, batch: false }));
-    }
+    if (ids.length === 0) return;
+    setConfirmation({
+      title: `删除 ${ids.length} 个任务？`,
+      description: '此操作不可撤销。仓库同步父任务会级联取消并删除其全部子任务。',
+      confirmLabel: '确认删除',
+      destructive: true,
+      action: async () => {
+        setPending((p) => ({ ...p, batch: true }));
+        try {
+          const result = await batchDeleteMutation.mutateAsync(ids);
+          if (result.failed > 0) toast.error(formatBatchResult(result, '删除'));
+          else toast.success(formatBatchResult(result, '删除'));
+          setSelectedIds(new Set());
+        } finally {
+          setPending((p) => ({ ...p, batch: false }));
+        }
+      },
+    });
+  }
+
+  function handleBatchCancel() {
+    const ids = [...selectedIds];
+    if (ids.length === 0) return;
+    setConfirmation({
+      title: `取消 ${ids.length} 个任务？`,
+      description: '排队任务会被移除，正在运行的同步及其 skopeo 子进程会被终止。',
+      confirmLabel: '确认取消任务',
+      action: async () => {
+        setPending((p) => ({ ...p, batch: true }));
+        try {
+          const result = await batchCancelMutation.mutateAsync(ids);
+          if (result.failed > 0) toast.error(formatBatchResult(result, '取消'));
+          else toast.success(formatBatchResult(result, '取消'));
+          setSelectedIds(new Set());
+        } finally {
+          setPending((p) => ({ ...p, batch: false }));
+        }
+      },
+    });
   }
 
   async function handleBatchRun() {
-    setPending((p) => ({ ...p, batchRun: true }));
+    const ids = [...selectedIds];
+    if (ids.length === 0) return;
+    setPending((p) => ({ ...p, batch: true }));
     try {
-      await batchRunMutation.mutateAsync(undefined);
-      toast.success('批量运行已开始');
+      const result = await batchRunMutation.mutateAsync(ids);
+      if (result.failed > 0) toast.error(formatBatchResult(result, '入队'));
+      else toast.success(formatBatchResult(result, '入队'));
+      setSelectedIds(new Set());
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '批量运行失败');
     } finally {
-      setPending((p) => ({ ...p, batchRun: false }));
+      setPending((p) => ({ ...p, batch: false }));
     }
   }
 
@@ -301,7 +392,7 @@ export default function App() {
         id: Number(filters.parentId),
         forceFull: true,
       });
-      toast.success('全量重跑已开始');
+      toast.success('全量重跑已入队');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '操作失败');
     } finally {
@@ -309,31 +400,43 @@ export default function App() {
     }
   }
 
-  async function handleCancelChildren() {
+  function handleCancelChildren() {
     if (!filters.parentId) return;
-    setPending((p) => ({ ...p, children: true }));
-    try {
-      await cancelChildrenMutation.mutateAsync(Number(filters.parentId));
-      toast.success('已取消全部排队子任务');
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '操作失败');
-    } finally {
-      setPending((p) => ({ ...p, children: false }));
-    }
+    const id = Number(filters.parentId);
+    setConfirmation({
+      title: `取消任务 #${id} 的全部活动子任务？`,
+      description: '排队子任务会被移除，正在运行的子任务及其同步进程会被终止；执行记录保留。',
+      confirmLabel: '取消全部子任务',
+      action: async () => {
+        setPending((p) => ({ ...p, children: true }));
+        try {
+          await cancelChildrenMutation.mutateAsync(id);
+          toast.success('已取消全部活动子任务');
+        } finally {
+          setPending((p) => ({ ...p, children: false }));
+        }
+      },
+    });
   }
 
-  async function handleDeleteChildren() {
+  function handleDeleteChildren() {
     if (!filters.parentId) return;
-    if (!confirm(`确定删除任务 #${filters.parentId} 的全部子任务？父任务保留。`)) return;
-    setPending((p) => ({ ...p, children: true }));
-    try {
-      await deleteChildrenMutation.mutateAsync(Number(filters.parentId));
-      toast.success('已删除全部子任务');
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '操作失败');
-    } finally {
-      setPending((p) => ({ ...p, children: false }));
-    }
+    const id = Number(filters.parentId);
+    setConfirmation({
+      title: `删除任务 #${id} 的全部子任务？`,
+      description: '全部子任务及其执行日志都会被删除，父任务保留。此操作不可撤销。',
+      confirmLabel: '删除全部子任务',
+      destructive: true,
+      action: async () => {
+        setPending((p) => ({ ...p, children: true }));
+        try {
+          await deleteChildrenMutation.mutateAsync(id);
+          toast.success('已删除全部子任务');
+        } finally {
+          setPending((p) => ({ ...p, children: false }));
+        }
+      },
+    });
   }
 
   function handleViewChildren(id: number) {
@@ -343,9 +446,10 @@ export default function App() {
   }
 
   const version = healthQuery.data?.version;
+  const serviceState = healthQuery.isPending ? 'loading' : healthQuery.isError ? 'error' : 'ok';
 
   return (
-    <div className="flex h-dvh min-h-0 flex-col overflow-hidden">
+    <div className="flex h-dvh min-h-0 flex-col overflow-hidden bg-background">
       <CommandBar
         version={version}
         search={filters.search}
@@ -355,15 +459,19 @@ export default function App() {
         createDisabled={loading}
       />
 
-      <StatsLine
-        stats={statsQuery.data}
-        loading={loading}
-        childrenStats={isChildrenView ? parentStats : null}
-        parentId={filters.parentId || undefined}
-      />
+      <main className="mx-auto flex w-full max-w-[1600px] min-h-0 flex-1 flex-col px-3 pb-3 sm:px-5 sm:pb-4">
+        <div className="shrink-0 px-1 py-2.5 sm:py-3">
+          <StatsLine
+            stats={statsQuery.data}
+            loading={statsQuery.isLoading}
+            childrenStats={isChildrenView ? parentStats : null}
+            parentId={filters.parentId || undefined}
+            serviceState={serviceState}
+          />
+        </div>
 
-      <div className="relative grid min-h-0 flex-1 grid-cols-1">
-        <TaskLedger
+        <div className="relative min-h-0 flex-1 overflow-hidden rounded-xl border bg-card shadow-sm">
+          <TaskLedger
           tasks={tasks}
           loading={loading}
           pageLoading={pageLoading}
@@ -395,8 +503,8 @@ export default function App() {
             setPinned(false);
             handleFilterChange({ ...filters, parentId: '' });
           }}
+          onToggleSelectAll={toggleSelectAll}
           onBatchRun={handleBatchRun}
-          batchRunPending={!!pending.batchRun}
           onCreateEmpty={() => setCreateOpen(true)}
           entrance={entrance}
           page={page}
@@ -409,38 +517,34 @@ export default function App() {
           }}
           onRetry={() => tasksQuery.refetch()}
         />
+        </div>
+      </main>
 
-        <TaskInspector
-          task={drawerTask}
-          open={drawerOpen}
-          pinned={pinned}
-          isChildrenView={isChildrenView}
-          parentChildrenStats={isChildrenView ? parentStats : null}
-          parentId={filters.parentId}
-          terminalRef={terminalRef}
-          onViewChildren={handleViewChildren}
-          onEdit={(task) => setEditTask(task)}
-          onClose={closeDrawer}
-        />
-      </div>
+      <TaskInspector
+        task={drawerTask}
+        open={drawerOpen}
+        pinned={pinned}
+        isChildrenView={isChildrenView}
+        parentChildrenStats={isChildrenView ? parentStats : null}
+        parentId={filters.parentId}
+        terminalRef={terminalRef}
+        onViewChildren={handleViewChildren}
+        onEdit={(task) => setEditTask(task)}
+        onClose={closeDrawer}
+        onDeleted={() => {
+          lastDrawerTaskRef.current = null;
+          setSelectedTaskId(null);
+          setPinned(false);
+        }}
+      />
 
-      <div className="hidden shrink-0 items-center gap-1.5 px-5 py-1.5 text-xs text-muted-foreground lg:flex">
-        <kbd className="rounded-sm border border-input bg-card px-1.5 py-0.5 font-mono text-[10.5px]">j</kbd>
-        <span>/</span>
-        <kbd className="rounded-sm border border-input bg-card px-1.5 py-0.5 font-mono text-[10.5px]">k</kbd>
-        <span>切换任务</span>
-        <span className="text-border">·</span>
-        <kbd className="rounded-sm border border-input bg-card px-1.5 py-0.5 font-mono text-[10.5px]">enter</kbd>
-        <span>打开/聚焦输出</span>
-        <span className="text-border">·</span>
-        <kbd className="rounded-sm border border-input bg-card px-1.5 py-0.5 font-mono text-[10.5px]">esc</kbd>
-        <span>关闭</span>
-        <span className="text-border">·</span>
-        <kbd className="rounded-sm border border-input bg-card px-1.5 py-0.5 font-mono text-[10.5px]">⌘K</kbd>
-        <span>搜索</span>
-      </div>
+      <AppFooter
+        version={version}
+        live2dOn={live2dOn}
+        onToggleLive2d={toggleLive2d}
+      />
 
-      <AppFooter version={version} />
+      <Live2dPet enabled={live2dOn} />
 
       <TaskFormDialog
         open={createOpen || !!editTask}
@@ -454,6 +558,19 @@ export default function App() {
         onSaved={() => {
           setCreateOpen(false);
           setEditTask(null);
+        }}
+      />
+
+      <ConfirmDialog
+        open={!!confirmation}
+        title={confirmation?.title ?? ''}
+        description={confirmation?.description ?? ''}
+        confirmLabel={confirmation?.confirmLabel}
+        destructive={confirmation?.destructive}
+        pending={confirmPending}
+        onConfirm={() => void handleConfirm()}
+        onOpenChange={(open) => {
+          if (!open) setConfirmation(null);
         }}
       />
     </div>

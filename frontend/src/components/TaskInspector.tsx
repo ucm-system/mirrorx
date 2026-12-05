@@ -1,18 +1,20 @@
-/**
- * 检查器抽屉（C2 · 右侧滑入）：
- * 头部（状态点+ID+名称+类型签 + 最大化/还原 + 关闭）→ 元数据表（调度[cron 描述]/
- * 标签过滤/TLS/子任务/本次开始）→ Tabs「执行输出｜最近执行」（终端独占高度：
- * running=实时 SSE（/logs/stream + 5s /logs 兜底）；历史=持久化 output + 状态小结行）
- * → 操作行（既有 mutations）。无层传输进度：后端无逐层数据，终端即承载该信息。
- */
+/** Task inspector: metadata, actions, persisted history, and live SSE output. */
 
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useState, type RefObject } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { CheckIcon, CopyIcon, Maximize2Icon, Minimize2Icon, XIcon } from 'lucide-react';
+import {
+  ArrowDownIcon,
+  CheckIcon,
+  CopyIcon,
+  Maximize2Icon,
+  Minimize2Icon,
+  XIcon,
+} from 'lucide-react';
 
 import { apiClient } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
@@ -25,14 +27,14 @@ import {
   taskKeys,
 } from '@/hooks/useTasks';
 import { copyText } from '@/lib/clipboard';
-import { fmtCompact, fmtDuration } from '@/lib/format';
+import { fmtCompact, fmtDuration, formatBytes, formatEta } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { StatusBadge, TaskTypeBadge } from '@/components/StatusBadge';
-import type { SyncLog, SyncTask } from '@/types';
+import type { SyncLog, SyncProgress, SyncTask } from '@/types';
 
 const BASE_URL = import.meta.env.VITE_API_URL || '/api';
 
-/** 保留旧行为：运行中条目排最前，其余按开始时间倒序。 */
+/** Keep running entries first, then order newest start time first. */
 function sortLogs(logs: SyncLog[]): SyncLog[] {
   return [...logs].sort((a, b) => {
     if (a.status === 'running') return -1;
@@ -45,95 +47,115 @@ const STATUS_SUMMARY: Record<string, string> = {
   running: '运行中',
   success: '成功',
   failed: '失败',
+  cancelled: '已取消',
 };
 
-/**
- * 双 Tab 日志区：
- * - 「执行输出」（默认）：选中"运行中"条目 → 实时 SSE；历史条目（默认最近一次）→
- *   该次执行的持久化 output（只读，附状态小结行）
- * - 「最近执行」：≤10 条历史（状态点/时间/耗时/error 截断）；点击 → 自动切到执行输出
- */
+type StreamState = 'idle' | 'connecting' | 'connected' | 'done' | 'error';
+
 function InspectorLogs({
   taskId,
   containerRef,
   maximized,
+  active,
+  taskActive,
 }: {
   taskId: number;
   containerRef: RefObject<HTMLDivElement | null>;
   maximized: boolean;
+  active: boolean;
+  taskActive: boolean;
 }) {
   const queryClient = useQueryClient();
   const logsQuery = useTaskLogs(taskId);
+  const refetchLogs = logsQuery.refetch;
   const logs = logsQuery.data ?? [];
   const sortedLogs = sortLogs(logs);
   const [logTab, setLogTab] = useState<'output' | 'recent'>('output');
   const [selectedLogId, setSelectedLogId] = useState<number | null>(null);
   const [liveOutput, setLiveOutput] = useState<string[]>([]);
-  const [isDone, setIsDone] = useState(false);
+  const [liveProgress, setLiveProgress] = useState<SyncProgress | null>(null);
+  const [streamState, setStreamState] = useState<StreamState>('idle');
+  const [autoScroll, setAutoScroll] = useState(true);
   const [copied, setCopied] = useState(false);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [copyTimer, setCopyTimer] = useState<ReturnType<typeof setTimeout> | null>(null);
 
-  // 选中条目：null = 最近一次；切任务时重置
   useEffect(() => {
     setSelectedLogId(null);
     setLogTab('output');
+    setLiveProgress(null);
   }, [taskId]);
-  const selectedLog =
-    sortedLogs.find((l) => l.id === selectedLogId) ?? sortedLogs[0] ?? null;
-  const liveMode = selectedLog?.status === 'running';
 
-  // SSE：连接实时日志流
+  const selectedLog = sortedLogs.find((log) => log.id === selectedLogId) ?? sortedLogs[0] ?? null;
+  const runningLog = selectedLog?.status === 'running';
+  const selectedId = selectedLog?.id;
+
+  // A queued task may have no running log yet. Poll while the inspector is
+  // open so the first running log appears and can then activate SSE below.
   useEffect(() => {
-    const es = new EventSource(`${BASE_URL}/tasks/${taskId}/logs/stream`);
-    setLiveOutput([]);
-    setIsDone(false);
+    if (!active || !taskActive) return;
+    const timer = setInterval(() => void refetchLogs(), 5000);
+    return () => clearInterval(timer);
+  }, [active, taskActive, taskId, refetchLogs]);
 
-    es.onmessage = (event) => {
+  // Only an open inspector viewing a running log needs an SSE connection.
+  useEffect(() => {
+    setLiveOutput([]);
+    if (!active || !runningLog) {
+      setStreamState('idle');
+      return;
+    }
+
+    const eventSource = new EventSource(`${BASE_URL}/tasks/${taskId}/logs/stream`);
+    setStreamState('connecting');
+    setLiveProgress(null);
+    eventSource.onopen = () => setStreamState('connected');
+    eventSource.onmessage = (event) => {
       try {
-        const data = JSON.parse(event.data) as { line?: string; done?: boolean };
+        const data = JSON.parse(event.data) as {
+          line?: string;
+          done?: boolean;
+          progress?: SyncProgress;
+        };
         if (data.done) {
-          es.close();
-          setIsDone(true);
+          eventSource.close();
+          setStreamState('done');
           queryClient.invalidateQueries({ queryKey: taskKeys.logs(taskId) });
         } else {
-          setLiveOutput((prev) => [...prev, data.line ?? '']);
+          setLiveOutput((previous) => [...previous, data.line ?? '']);
+          if (data.progress) setLiveProgress(data.progress);
         }
       } catch {
-        // 忽略无法解析的事件
+        // Ignore malformed events; polling still provides persisted output.
       }
     };
-
-    es.onerror = () => {
-      es.close();
-      setIsDone(true);
+    eventSource.onerror = () => {
+      eventSource.close();
+      setStreamState('error');
     };
+    return () => eventSource.close();
+  }, [taskId, queryClient, active, runningLog, selectedId]);
 
-    return () => {
-      es.close();
-    };
-  }, [taskId, queryClient]);
+  useEffect(() => setAutoScroll(true), [taskId, selectedLogId, logTab]);
 
-  // 自动滚动到底部
-  const scrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [liveOutput, selectedLogId, logTab]);
+    const element = containerRef.current;
+    if (element && autoScroll) element.scrollTop = element.scrollHeight;
+  }, [liveOutput, selectedLogId, logTab, autoScroll, containerRef]);
 
   useEffect(() => {
     return () => {
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (copyTimer) clearTimeout(copyTimer);
     };
-  }, []);
+  }, [copyTimer]);
 
   async function handleCopy(text: string) {
     try {
       await copyText(text);
       setCopied(true);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+      if (copyTimer) clearTimeout(copyTimer);
+      setCopyTimer(setTimeout(() => setCopied(false), 1500));
     } catch {
-      // 环境不支持复制（非 HTTPS / 非 localhost）
+      toast.error('复制失败，请检查浏览器剪贴板权限');
     }
   }
 
@@ -144,13 +166,8 @@ function InspectorLogs({
       ? selectedLog.output.split('\n')
       : [];
   const historyLines = selectedLog?.output ? selectedLog.output.split('\n') : [];
-  const lines = liveMode ? liveLines : historyLines;
-  const copyValue = liveMode
-    ? hasLive
-      ? liveOutput.join('\n')
-      : (selectedLog?.output ?? '')
-    : (selectedLog?.output ?? '');
-
+  const lines = runningLog ? liveLines : historyLines;
+  const copyValue = runningLog && hasLive ? liveOutput.join('\n') : (selectedLog?.output ?? '');
   const summaryMeta = selectedLog
     ? `${fmtCompact(selectedLog.started_at)} → ${fmtCompact(selectedLog.finished_at)} · ${fmtDuration(selectedLog.started_at, selectedLog.finished_at)}`
     : '';
@@ -164,41 +181,49 @@ function InspectorLogs({
   return (
     <Tabs
       value={logTab}
-      onValueChange={(v) => setLogTab(v as 'output' | 'recent')}
+      onValueChange={(value) => setLogTab(value as 'output' | 'recent')}
       className="flex min-h-0 flex-1 flex-col px-4 pb-3 pt-2"
     >
       <TabsList className="shrink-0">
-        <TabsTrigger value="output" className="flex-1">
-          执行输出
-        </TabsTrigger>
+        <TabsTrigger value="output" className="flex-1">执行输出</TabsTrigger>
         <TabsTrigger value="recent" className="flex-1">
           最近执行
           {sortedLogs.length > 0 && (
-            <span
-              className={cn(
-                'ml-1.5 font-mono text-[11px] tabular-nums',
-                logTab === 'recent' ? 'text-foreground/80' : 'text-muted-foreground',
-              )}
-            >
+            <span className={cn('ml-1.5 font-mono text-[11px] tabular-nums', logTab === 'recent' ? 'text-foreground/80' : 'text-muted-foreground')}>
               {sortedLogs.length}
             </span>
           )}
         </TabsTrigger>
       </TabsList>
 
-      {/* 执行输出：终端独占剩余全部高度 */}
       <TabsContent value="output" className="mt-2 flex min-h-0 flex-1 flex-col">
-        <div className="mb-2 flex shrink-0 items-center text-[11.5px] font-semibold tracking-[0.06em] text-muted-foreground">
-          {liveMode ? '实时输出' : '执行输出'}
-          <span className="ml-auto flex items-center gap-2 font-normal">
+        <div className="mb-2 flex min-h-7 shrink-0 items-center gap-2 text-[11.5px] font-semibold tracking-[0.04em] text-muted-foreground">
+          <span>{runningLog ? '实时输出' : '执行输出'}</span>
+          {runningLog && streamState === 'connected' && <span className="font-normal text-info">已连接</span>}
+          {runningLog && streamState === 'error' && <span className="font-normal text-warning">已断线</span>}
+          {runningLog && liveProgress && (
+            <span className="font-normal text-info tabular-nums">
+              {liveProgress.percent}% · {formatEta(liveProgress.percent, selectedLog?.started_at)}
+            </span>
+          )}
+          <span className="ml-auto flex items-center gap-1.5 font-normal">
+            {!autoScroll && lines.length > 0 && (
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  const element = containerRef.current;
+                  if (element) element.scrollTop = element.scrollHeight;
+                  setAutoScroll(true);
+                }}
+              >
+                <ArrowDownIcon />
+                回到底部
+              </Button>
+            )}
             <span className="font-mono">skopeo</span>
             {copyValue && (
-              <Button
-                variant="outline"
-                size="xs"
-                title="复制输出"
-                onClick={() => handleCopy(copyValue)}
-              >
+              <Button variant="outline" size="xs" title="复制输出" onClick={() => void handleCopy(copyValue)}>
                 {copied ? <CheckIcon /> : <CopyIcon />}
                 {copied ? '已复制' : '复制'}
               </Button>
@@ -207,10 +232,16 @@ function InspectorLogs({
         </div>
         <div
           ref={containerRef}
-          tabIndex={-1}
+          tabIndex={0}
+          data-terminal
+          role="log"
           aria-label="实时输出终端"
+          onScroll={(event) => {
+            const element = event.currentTarget;
+            setAutoScroll(element.scrollHeight - element.scrollTop - element.clientHeight < 32);
+          }}
           className={cn(
-            'min-h-32 flex-1 overflow-y-auto rounded-md border bg-[#0a0b0e] p-2.5 font-mono text-[13px] leading-[1.75] text-[#c9d2e0] outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+            'min-h-32 flex-1 overflow-auto rounded-lg border bg-[#0a0b0e] p-3 font-mono text-[12.5px] leading-[1.75] text-[#c9d2e0] outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
             maximized && 'overflow-x-auto',
           )}
         >
@@ -221,53 +252,45 @@ function InspectorLogs({
               <Skeleton className="h-3 w-2/3 opacity-40" />
             </div>
           ) : lines.length === 0 ? (
-            <span className="text-[#79818f]">
-              {liveMode ? '等待输出...' : '暂无输出'}
+            <span className="text-[#8b95a7]">
+              {runningLog
+                ? streamState === 'connecting'
+                  ? '正在连接实时输出…'
+                  : streamState === 'error'
+                    ? '实时连接不可用，等待持久化日志更新…'
+                    : '等待输出…'
+                : '暂无输出'}
             </span>
           ) : (
             <>
-              {lines.map((line, i) => (
-                <div
-                  key={i}
-                  className={cn(
-                    maximized ? 'whitespace-pre' : 'break-all whitespace-pre-wrap',
-                  )}
-                >
-                  {line}
-                </div>
+              {lines.map((line, index) => (
+                <div key={index} className={cn(maximized ? 'whitespace-pre' : 'break-all whitespace-pre-wrap')}>{line}</div>
               ))}
-              {liveMode && !isDone && hasLive && (
-                <span aria-hidden className="ml-0.5 inline-block h-3.5 w-1.5 bg-primary align-text-bottom" />
+              {runningLog && streamState === 'done' && (
+                <div className="mt-1.5 border-t border-border pt-1 font-semibold text-info">实时输出已结束</div>
               )}
-              {liveMode && isDone && hasLive && (
-                <div className="mt-1.5 border-t border-border pt-1 font-semibold text-success">
-                  同步完成
-                </div>
-              )}
-              {!liveMode && selectedLog && (
-                <div
-                  className={cn(
-                    'mt-1.5 border-t border-border pt-1 font-semibold',
-                    summaryColor,
-                  )}
-                >
-                  {(STATUS_SUMMARY[selectedLog.status] ?? selectedLog.status) +
-                    (summaryMeta ? ` · ${summaryMeta}` : '')}
+              {!runningLog && selectedLog && (
+                <div className={cn('mt-1.5 border-t border-border pt-1 font-semibold', summaryColor)}>
+                  {(STATUS_SUMMARY[selectedLog.status] ?? selectedLog.status) + (summaryMeta ? ` · ${summaryMeta}` : '')}
                 </div>
               )}
             </>
           )}
+          {runningLog && streamState === 'error' && (
+            <div className="mt-2 border-t border-[#3d3320] pt-2 text-[#d8ad57]">
+              实时连接已断开。当前保留已接收内容，持久化日志仍会每 5 秒刷新。
+            </div>
+          )}
         </div>
       </TabsContent>
 
-      {/* 最近执行：≤10 条，点击 → 切到执行输出 Tab */}
       <TabsContent value="recent" className="mt-2 min-h-0 flex-1 overflow-y-auto">
         {sortedLogs.length === 0 ? (
           <p className="py-8 text-center text-xs text-muted-foreground">暂无执行记录</p>
         ) : (
           <div className="flex flex-col">
             {sortedLogs.slice(0, 10).map((log) => {
-              const active = selectedLog?.id === log.id;
+              const activeLog = selectedLog?.id === log.id;
               return (
                 <button
                   key={log.id}
@@ -277,8 +300,8 @@ function InspectorLogs({
                     setLogTab('output');
                   }}
                   className={cn(
-                    'flex w-full items-center gap-2 rounded-sm border-b border-border/60 px-1 py-2 text-left transition-colors hover:bg-accent',
-                    active && 'bg-accent',
+                    'flex w-full flex-wrap items-center gap-2 rounded-md border-b border-border/60 px-2 py-2.5 text-left transition-colors hover:bg-accent',
+                    activeLog && 'bg-accent',
                   )}
                 >
                   <StatusBadge status={log.status} />
@@ -289,12 +312,7 @@ function InspectorLogs({
                     {fmtDuration(log.started_at, log.finished_at)}
                   </span>
                   {log.error && (
-                    <span
-                      className="min-w-0 flex-1 truncate text-right text-[11px] text-destructive"
-                      title={log.error}
-                    >
-                      {log.error}
-                    </span>
+                    <span className="w-full truncate text-xs text-destructive" title={log.error}>{log.error}</span>
                   )}
                 </button>
               );
@@ -317,11 +335,10 @@ export function TaskInspector({
   onViewChildren,
   onEdit,
   onClose,
+  onDeleted,
 }: {
   task: SyncTask | null;
-  /** 抽屉开合状态（显式动作：点击行 / enter 打开；× / esc / 点外部关闭） */
   open: boolean;
-  /** 钉住：显示关闭按钮，Esc/点外部关闭，j/k 跟随 */
   pinned: boolean;
   isChildrenView: boolean;
   parentChildrenStats: SyncTask['children_stats'];
@@ -330,6 +347,7 @@ export function TaskInspector({
   onViewChildren: (id: number) => void;
   onEdit: (task: SyncTask) => void;
   onClose: () => void;
+  onDeleted: () => void;
 }) {
   const runMutation = useRunTask();
   const cancelMutation = useCancelTask();
@@ -337,8 +355,9 @@ export function TaskInspector({
   const resumeMutation = useResumeTask();
   const deleteMutation = useDeleteTask();
   const [busy, setBusy] = useState<Record<string, boolean>>({});
-  // 最大化：仅组件内状态，关抽屉时重置
   const [maximized, setMaximized] = useState(false);
+  const [confirmation, setConfirmation] = useState<{ type: 'cancel' | 'delete'; task: SyncTask } | null>(null);
+
   useEffect(() => {
     if (!open) setMaximized(false);
   }, [open]);
@@ -348,44 +367,60 @@ export function TaskInspector({
   }
 
   async function act(key: string, fn: () => Promise<unknown>): Promise<unknown> {
-    setBusy((prev) => ({ ...prev, [key]: true }));
+    setBusy((previous) => ({ ...previous, [key]: true }));
     try {
       return await fn();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '操作失败');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '操作失败');
       return undefined;
     } finally {
-      setBusy((prev) => ({ ...prev, [key]: false }));
+      setBusy((previous) => ({ ...previous, [key]: false }));
     }
   }
 
-  async function handleRun(task: SyncTask, forceFull = false) {
-    const res = await act(`run-${task.id}`, () =>
-      runMutation.mutateAsync({ id: task.id, forceFull }),
-    );
-    if (res) toast.success(forceFull ? '全量重跑已开始' : '同步已开始');
+  async function handleRun(taskToRun: SyncTask, forceFull = false) {
+    const result = await act(`run-${taskToRun.id}`, () => runMutation.mutateAsync({ id: taskToRun.id, forceFull }));
+    if (result) toast.success(forceFull ? '全量重跑已入队' : '同步已入队');
   }
 
-  async function handleCancel(task: SyncTask) {
-    if (!confirm(`确定取消任务 #${task.id}？正在执行的同步会被终止。`)) return;
-    const res = await act(`cancel-${task.id}`, () => cancelMutation.mutateAsync(task.id));
-    if (res) toast.success(`任务 #${task.id} 已取消`);
+  async function handlePause(taskToPause: SyncTask) {
+    const result = await act(`pause-${taskToPause.id}`, () => pauseMutation.mutateAsync(taskToPause.id));
+    if (result) toast.success('已暂停');
   }
 
-  async function handlePause(task: SyncTask) {
-    const res = await act(`pause-${task.id}`, () => pauseMutation.mutateAsync(task.id));
-    if (res) toast.success('已暂停');
+  async function handleResume(taskToResume: SyncTask) {
+    const result = await act(`resume-${taskToResume.id}`, () => resumeMutation.mutateAsync(taskToResume.id));
+    if (result) toast.success('已恢复');
   }
 
-  async function handleResume(task: SyncTask) {
-    const res = await act(`resume-${task.id}`, () => resumeMutation.mutateAsync(task.id));
-    if (res) toast.success('已恢复');
+  async function performConfirmation() {
+    if (!confirmation) return;
+    const { type, task: targetTask } = confirmation;
+    if (type === 'cancel') {
+      const result = await act(`cancel-${targetTask.id}`, () => cancelMutation.mutateAsync(targetTask.id));
+      if (result) {
+        toast.success(`任务 #${targetTask.id} 已取消`);
+        setConfirmation(null);
+      }
+      return;
+    }
+
+    const result = await act(`delete-${targetTask.id}`, () => deleteMutation.mutateAsync(targetTask.id));
+    if (result) {
+      toast.success(`任务 #${targetTask.id} 已删除`);
+      setConfirmation(null);
+      onDeleted();
+    }
   }
 
-  async function handleDelete(task: SyncTask) {
-    if (!confirm(`确定删除任务 #${task.id}？此操作不可撤销。`)) return;
-    const res = await act(`delete-${task.id}`, () => deleteMutation.mutateAsync(task.id));
-    if (res) toast.success(`任务 #${task.id} 已删除`);
+  async function handleCopyRoute() {
+    if (!task) return;
+    try {
+      await copyText(dst);
+      toast.success('目标镜像地址已复制');
+    } catch {
+      toast.error('复制失败，请检查浏览器剪贴板权限');
+    }
   }
 
   const isRepoParent = !!task && task.task_type === 'repo' && !task.parent_id;
@@ -394,183 +429,126 @@ export function TaskInspector({
     task.status !== 'paused' &&
     !(task.status === 'completed' && task.task_type === 'once') &&
     !['running', 'queued'].includes(task.last_status);
-  const name = task
-    ? (task.source_repo || task.source_image || '').split('/').pop() || `任务 #${task.id}`
-    : '';
+  const name = task ? (task.source_repo || task.source_image || '').split('/').pop() || `任务 #${task.id}` : '';
   const src = task ? (task.source_repo || task.source_image || '—') : '';
   const dst = task ? (task.target_repo || task.target_image || '—') : '';
+  const confirmBusy = confirmation ? isBusy(`${confirmation.type}-${confirmation.task.id}`) : false;
 
   return (
-    <aside
-      data-state={open ? 'open' : 'closed'}
-      data-maximized={maximized}
-      data-slot="task-drawer"
-      aria-label="任务检查器"
-      aria-hidden={!open}
-      inert={!open}
-      className={cn(
-        'fixed right-0 bottom-0 top-[52px] z-30 flex w-full min-h-0 flex-col border-l bg-card transition-[transform,width]',
-        open
-          ? 'translate-x-0 duration-[250ms]'
-          : 'pointer-events-none translate-x-full duration-150',
-        maximized ? 'sm:w-[min(85vw,1100px)]' : 'sm:w-[560px]',
-      )}
-    >
-      {!task ? (
-        <div className="flex flex-1 items-center justify-center px-6 text-center text-muted-foreground">
-          {isChildrenView ? '选择左侧子任务查看详情' : '选择左侧任务查看详情'}
-        </div>
-      ) : (
-        <>
-          {/* 头部：状态 + 名称 + 最大化/还原 + 关闭（钉住时）+ 类型签 */}
-          <div className="border-b px-4 pb-3 pt-4">
-            <div className="flex items-center gap-2 text-sm font-semibold">
-              {task.status === 'paused' ? (
-                <StatusBadge status="paused" />
-              ) : task.last_status ? (
-                <StatusBadge status={task.last_status} />
-              ) : null}
-              <span className="font-mono tabular-nums">#{task.id}</span>
-              <span className="truncate">· {name}</span>
-              <span className="ml-auto flex shrink-0 items-center gap-1">
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  title={maximized ? '还原宽度' : '最大化抽屉'}
-                  aria-label={maximized ? '还原抽屉宽度' : '最大化抽屉'}
-                  onClick={() => setMaximized((m) => !m)}
-                >
-                  {maximized ? <Minimize2Icon /> : <Maximize2Icon />}
-                </Button>
-                {pinned && (
+    <>
+      <aside
+        data-state={open ? 'open' : 'closed'}
+        data-maximized={maximized}
+        data-slot="task-drawer"
+        aria-label="任务检查器"
+        aria-hidden={!open}
+        inert={!open}
+        className={cn(
+          'fixed inset-y-0 right-0 z-40 flex min-h-0 w-full flex-col border-l bg-card shadow-2xl transition-[transform,width]',
+          open ? 'translate-x-0 duration-[250ms]' : 'pointer-events-none translate-x-full duration-150',
+          maximized ? 'sm:w-[min(85vw,1100px)]' : 'sm:w-[560px]',
+        )}
+      >
+        {!task ? (
+          <div className="flex flex-1 items-center justify-center px-6 text-center text-muted-foreground">
+            {isChildrenView ? '选择子任务查看详情' : '选择任务查看详情'}
+          </div>
+        ) : (
+          <>
+            <div className="border-b px-4 pb-3 pt-4">
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                {task.status === 'paused' ? <StatusBadge status="paused" /> : task.last_status ? <StatusBadge status={task.last_status} /> : null}
+                <span className="font-mono tabular-nums">#{task.id}</span>
+                <span className="truncate">· {name}</span>
+                <span className="ml-auto flex shrink-0 items-center gap-1">
                   <Button
                     variant="ghost"
                     size="icon-xs"
-                    title="关闭检查器"
-                    aria-label="关闭检查器"
-                    onClick={onClose}
+                    title={maximized ? '还原宽度' : '最大化抽屉'}
+                    aria-label={maximized ? '还原抽屉宽度' : '最大化抽屉'}
+                    onClick={() => setMaximized((value) => !value)}
                   >
-                    <XIcon />
+                    {maximized ? <Minimize2Icon /> : <Maximize2Icon />}
                   </Button>
-                )}
-                <TaskTypeBadge taskType={task.task_type} isChild={!!task.parent_id} variant="tag" />
-              </span>
-            </div>
-            <div className="mt-1 truncate font-mono text-xs text-muted-foreground">
-              {src} → {dst}
-            </div>
-          </div>
-
-          {/* 元数据表 */}
-          <div className="border-b px-4 py-3">
-            <MetaRows task={task} />
-            {isChildrenView && (
-              <div className="mt-2 border-t border-border pt-2">
-                <ParentStatsRows
-                  parentId={parentId}
-                  childrenStats={parentChildrenStats}
-                />
+                  {pinned && (
+                    <Button variant="ghost" size="icon-xs" title="关闭检查器" aria-label="关闭检查器" onClick={onClose}>
+                      <XIcon />
+                    </Button>
+                  )}
+                  <TaskTypeBadge taskType={task.task_type} isChild={!!task.parent_id} variant="tag" />
+                </span>
               </div>
-            )}
-          </div>
-
-          {/* 最近执行 + 终端（Tabs：执行输出｜最近执行） */}
-          <InspectorLogs taskId={task.id} containerRef={terminalRef} maximized={maximized} />
-
-          {/* 操作行 */}
-          <div className="flex flex-wrap gap-2 border-t px-4 py-3">
-            {canRun && (
-              <Button
-                size="sm"
-                className="min-w-16 flex-1"
-                title="执行同步"
-                disabled={isBusy(`run-${task.id}`)}
-                onClick={() => handleRun(task)}
-              >
-                运行
-              </Button>
-            )}
-            {(task.last_status === 'running' || task.last_status === 'queued') && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="min-w-16 flex-1"
-                title="取消"
-                disabled={isBusy(`cancel-${task.id}`)}
-                onClick={() => handleCancel(task)}
-              >
-                取消
-              </Button>
-            )}
-            {task.status === 'active' && task.task_type !== 'once' && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="min-w-16 flex-1"
-                title="暂停"
-                disabled={isBusy(`pause-${task.id}`)}
-                onClick={() => handlePause(task)}
-              >
-                暂停
-              </Button>
-            )}
-            {task.status === 'paused' && (
-              <Button
-                size="sm"
-                className="min-w-16 flex-1"
-                title="恢复"
-                disabled={isBusy(`resume-${task.id}`)}
-                onClick={() => handleResume(task)}
-              >
-                恢复
-              </Button>
-            )}
-            {isRepoParent && (
-              <>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="min-w-16 flex-1"
-                  title="强制全量重跑（忽略增量，重新同步所有标签）"
-                  disabled={isBusy(`run-${task.id}`)}
-                  onClick={() => handleRun(task, true)}
-                >
-                  强制全量
+              <div className="mt-2 flex items-start gap-1.5 rounded-md bg-muted/50 px-2.5 py-2 font-mono text-[11px] leading-5 text-muted-foreground">
+                <div className="min-w-0 flex-1 break-all">
+                  <div><span className="font-sans">源</span> {src}</div>
+                  <div><span className="font-sans">目标</span> {dst}</div>
+                </div>
+                <Button variant="ghost" size="icon-xs" aria-label="复制目标镜像地址" title="复制目标镜像地址" onClick={() => void handleCopyRoute()}>
+                  <CopyIcon />
                 </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="min-w-16 flex-1"
-                  title="进入子任务视图"
-                  onClick={() => onViewChildren(task.id)}
-                >
-                  子任务视图
-                </Button>
-              </>
-            )}
-            <Button
-              variant="outline"
-              size="sm"
-              className="min-w-16 flex-1"
-              title="编辑"
-              onClick={() => onEdit(task)}
-            >
-              编辑
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="min-w-16 flex-1"
-              title="删除"
-              disabled={isBusy(`delete-${task.id}`)}
-              onClick={() => handleDelete(task)}
-            >
-              删除
-            </Button>
-          </div>
-        </>
-      )}
-    </aside>
+              </div>
+            </div>
+
+            <div className="border-b px-4 py-3">
+              <MetaRows task={task} />
+              {isChildrenView && (
+                <div className="mt-2 border-t border-border pt-2">
+                  <ParentStatsRows parentId={parentId} childrenStats={parentChildrenStats} />
+                </div>
+              )}
+            </div>
+
+            <InspectorLogs
+              taskId={task.id}
+              containerRef={terminalRef}
+              maximized={maximized}
+              active={open}
+              taskActive={['queued', 'running'].includes(task.last_status)}
+            />
+
+            <div className="flex flex-wrap gap-2 border-t bg-background/50 px-4 py-3">
+              {canRun && (
+                <Button size="sm" className="min-w-16 flex-1" title="执行同步" disabled={isBusy(`run-${task.id}`)} onClick={() => void handleRun(task)}>运行</Button>
+              )}
+              {(task.last_status === 'running' || task.last_status === 'queued') && (
+                <Button variant="outline" size="sm" className="min-w-16 flex-1" title="取消" disabled={isBusy(`cancel-${task.id}`)} onClick={() => setConfirmation({ type: 'cancel', task })}>取消</Button>
+              )}
+              {task.status === 'active' && task.task_type !== 'once' && (
+                <Button variant="outline" size="sm" className="min-w-16 flex-1" title="暂停" disabled={isBusy(`pause-${task.id}`)} onClick={() => void handlePause(task)}>暂停</Button>
+              )}
+              {task.status === 'paused' && (
+                <Button variant="outline" size="sm" className="min-w-16 flex-1" title="恢复" disabled={isBusy(`resume-${task.id}`)} onClick={() => void handleResume(task)}>恢复</Button>
+              )}
+              {isRepoParent && (
+                <>
+                  <Button variant="outline" size="sm" className="min-w-16 flex-1" title="强制全量重跑" disabled={isBusy(`run-${task.id}`)} onClick={() => void handleRun(task, true)}>强制全量</Button>
+                  <Button variant="outline" size="sm" className="min-w-16 flex-1" title="进入子任务视图" onClick={() => onViewChildren(task.id)}>子任务视图</Button>
+                </>
+              )}
+              <Button variant="outline" size="sm" className="min-w-16 flex-1" title="编辑" onClick={() => onEdit(task)}>编辑</Button>
+              <Button variant="outline" size="sm" className="min-w-16 flex-1 text-destructive hover:text-destructive" title="删除" disabled={isBusy(`delete-${task.id}`)} onClick={() => setConfirmation({ type: 'delete', task })}>删除</Button>
+            </div>
+          </>
+        )}
+      </aside>
+
+      <ConfirmDialog
+        open={!!confirmation}
+        title={confirmation?.type === 'delete' ? `删除任务 #${confirmation.task.id}？` : `取消任务 #${confirmation?.task.id}？`}
+        description={
+          confirmation?.type === 'delete'
+            ? `任务及其执行日志将被永久删除。${confirmation.task.task_type === 'repo' && !confirmation.task.parent_id ? '全部子任务也会级联取消并删除。' : ''}此操作不可撤销。`
+            : '正在运行的同步及其 skopeo 子进程会被终止；排队任务会从队列移除。'
+        }
+        confirmLabel={confirmation?.type === 'delete' ? '确认删除' : '确认取消任务'}
+        destructive={confirmation?.type === 'delete'}
+        pending={confirmBusy}
+        onConfirm={() => void performConfirmation()}
+        onOpenChange={(next) => {
+          if (!next) setConfirmation(null);
+        }}
+      />
+    </>
   );
 }
 
@@ -578,25 +556,15 @@ function MetaRow({ k, v, dim, mono }: { k: string; v: React.ReactNode; dim?: boo
   return (
     <>
       <span className="text-xs text-muted-foreground">{k}</span>
-      <span
-        className={cn(
-          'truncate text-xs',
-          mono && 'font-mono tabular-nums',
-          dim ? 'text-muted-foreground' : 'text-foreground',
-        )}
-      >
-        {v}
-      </span>
+      <span className={cn('break-words text-xs', mono && 'font-mono tabular-nums', dim ? 'text-muted-foreground' : 'text-foreground')}>{v}</span>
     </>
   );
 }
 
-/** 元数据表：调度（cron 防抖描述）/ 标签过滤 / TLS / 子任务 / 本次开始 */
 function MetaRows({ task }: { task: SyncTask }) {
   const [cronDesc, setCronDesc] = useState<string | null>(null);
   const schedule = task.schedule?.trim() ?? '';
 
-  // cron 描述（防抖 300ms，走 /api/tasks/cron/describe）
   useEffect(() => {
     if (!schedule) {
       setCronDesc(null);
@@ -604,8 +572,8 @@ function MetaRows({ task }: { task: SyncTask }) {
     }
     const timer = setTimeout(async () => {
       try {
-        const res = await apiClient.describeCron(schedule);
-        setCronDesc(res.description);
+        const response = await apiClient.describeCron(schedule);
+        setCronDesc(response.description);
       } catch {
         setCronDesc(null);
       }
@@ -613,38 +581,39 @@ function MetaRows({ task }: { task: SyncTask }) {
     return () => clearTimeout(timer);
   }, [schedule]);
 
-  const cs = task.children_stats;
+  const children = task.children_stats;
 
   return (
     <div className="grid grid-cols-[64px_minmax(0,1fr)] items-baseline gap-x-3 gap-y-2">
-      <MetaRow
-        k="调度"
-        mono={!!schedule}
-        v={schedule ? (cronDesc ? `${schedule} · ${cronDesc}` : schedule) : '—'}
-      />
+      <MetaRow k="调度" mono={!!schedule} v={schedule ? (cronDesc ? `${schedule} · ${cronDesc}` : schedule) : '—'} />
       <MetaRow k="标签过滤" mono={!!task.tag_filter} v={task.tag_filter || '—'} />
-      <MetaRow
-        k="TLS"
-        dim
-        v={`源 ${task.src_tls_verify ? '校验' : '跳过'} · 目标 ${task.dest_tls_verify ? '校验' : '跳过'}`}
-      />
+      <MetaRow k="TLS" dim v={`源 ${task.src_tls_verify ? '校验' : '跳过'} · 目标 ${task.dest_tls_verify ? '校验' : '跳过'}`} />
       <MetaRow
         k="子任务"
-        mono={!!cs}
-        v={
-          task.task_type === 'repo' && !task.parent_id
-            ? cs
-              ? `${cs.total} 个 · ${cs.success} 成功 / ${cs.failed} 失败`
-              : '—'
-            : '—'
-        }
+        mono={!!children}
+        v={task.task_type === 'repo' && !task.parent_id ? children ? `${children.total} 个 · ${children.success} 成功 / ${children.failed} 失败` : '—' : '—'}
       />
+      {task.sync_progress && (
+        <>
+          <MetaRow
+            k="层数/大小"
+            mono
+            v={`${task.sync_progress.layers_done}/${task.sync_progress.layers_total} 层 · ${formatBytes(task.sync_progress.size_bytes)}`}
+          />
+          {task.sync_progress.architectures.length > 0 && (
+            <MetaRow
+              k="架构"
+              dim
+              v={task.sync_progress.architectures.map((arch) => arch.replace(/^linux\//, '')).join(' · ')}
+            />
+          )}
+        </>
+      )}
       <MetaRow k="本次开始" mono v={fmtCompact(task.last_run_time)} />
     </div>
   );
 }
 
-/** 子任务视图：父任务 children_stats 汇总 */
 function ParentStatsRows({
   parentId,
   childrenStats,
@@ -652,18 +621,14 @@ function ParentStatsRows({
   parentId: string;
   childrenStats: SyncTask['children_stats'];
 }) {
-  const cs = childrenStats;
+  const children = childrenStats;
   return (
     <div className="grid grid-cols-[64px_minmax(0,1fr)] items-baseline gap-x-3 gap-y-2">
       <MetaRow k="父任务" mono v={`#${parentId}`} />
       <MetaRow
         k="子任务"
-        mono={!!cs}
-        v={
-          cs
-            ? `${cs.total} 个 · ${cs.running} 执行中 / ${cs.queued} 排队 / ${cs.success} 成功 / ${cs.failed} 失败`
-            : '—'
-        }
+        mono={!!children}
+        v={children ? `${children.total} 个 · ${children.running} 执行中 / ${children.queued} 排队 / ${children.success} 成功 / ${children.failed} 失败` : '—'}
       />
     </div>
   );

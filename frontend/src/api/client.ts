@@ -20,7 +20,7 @@ const TIMEOUT_MS = 30000;
 
 // ── Request Helper ─────────────────────────────────────────────
 
-/** FastAPI error payloads carry a `detail` field (string or validation array). */
+/** Preserve the original detail for callers while deriving a readable message. */
 function extractDetail(body: unknown): unknown {
   if (body !== null && typeof body === 'object' && 'detail' in body) {
     return (body as { detail: unknown }).detail;
@@ -28,17 +28,60 @@ function extractDetail(body: unknown): unknown {
   return body;
 }
 
+function validationMessage(detail: unknown[]): string {
+  return detail
+    .map((item) => {
+      if (item && typeof item === 'object') {
+        const value = item as { loc?: unknown[]; msg?: unknown; message?: unknown };
+        const field = value.loc?.filter((part) => part !== 'body').join('.');
+        const message = value.msg ?? value.message;
+        if (typeof message === 'string') return field ? `${field}: ${message}` : message;
+      }
+      return String(item);
+    })
+    .join('；');
+}
+
+function errorMessage(status: number, body: unknown, detail: unknown): string {
+  if (status === 429) return '请求过于频繁，请稍后重试';
+  if (body && typeof body === 'object') {
+    if ('error' in body) {
+      const error = (body as { error: unknown }).error;
+      if (error && typeof error === 'object' && 'message' in error) {
+        const message = (error as { message: unknown }).message;
+        if (typeof message === 'string' && message) return message;
+      }
+    }
+    if ('message' in body) {
+      const message = (body as { message: unknown }).message;
+      if (typeof message === 'string' && message) return message;
+    }
+  }
+  if (Array.isArray(detail)) return validationMessage(detail);
+  if (typeof detail === 'string' && detail) return detail;
+  if (status === 404) return '请求的资源不存在或已被删除';
+  if (status >= 500) return '服务器暂时不可用，请稍后重试';
+  return `请求失败（HTTP ${status}）`;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: unknown;
+  readonly code?: string;
+  readonly requestId?: string;
 
-  constructor(status: number, detail: unknown, message?: string) {
-    const fallback =
-      typeof detail === 'string' && detail ? detail : `HTTP ${status}`;
-    super(message ?? fallback);
+  constructor(
+    status: number,
+    detail: unknown,
+    message?: string,
+    options: { code?: string; requestId?: string } = {},
+  ) {
+    super(message ?? (typeof detail === 'string' && detail ? detail : `HTTP ${status}`));
     this.name = 'ApiError';
     this.status = status;
     this.detail = detail;
+    this.code = options.code;
+    this.requestId = options.requestId;
   }
 }
 
@@ -56,7 +99,21 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
     if (!res.ok) {
       const body: unknown = await res.json().catch(() => null);
-      throw new ApiError(res.status, extractDetail(body));
+      const detail = extractDetail(body);
+      const domainError =
+        body && typeof body === 'object' && 'error' in body
+          ? (body as { error: { code?: unknown } }).error
+          : null;
+      const requestId =
+        body && typeof body === 'object' && 'request_id' in body
+          ? (body as { request_id?: unknown }).request_id
+          : undefined;
+      throw new ApiError(res.status, detail, errorMessage(res.status, body, detail), {
+        code: typeof domainError?.code === 'string' ? domainError.code : undefined,
+        requestId:
+          res.headers.get('X-Request-ID') ??
+          (typeof requestId === 'string' ? requestId : undefined),
+      });
     }
 
     const text = await res.text();
@@ -66,9 +123,9 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
       throw err;
     }
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new ApiError(408, 'Request timed out');
+      throw new ApiError(408, 'Request timed out', '请求超时，请稍后重试');
     }
-    throw new ApiError(0, 'Cannot connect to server');
+    throw new ApiError(0, 'Cannot connect to server', '无法连接服务器，请检查网络或服务状态');
   } finally {
     clearTimeout(timeoutId);
   }
@@ -120,8 +177,11 @@ export const apiClient = {
   cancelTask: (id: number): Promise<ActionResponse> =>
     request(`/tasks/${id}/cancel`, { method: 'POST' }),
 
-  batchRun: (): Promise<ActionResponse> =>
-    request('/tasks/batch-run', { method: 'POST' }),
+  batchRun: (ids: number[]): Promise<BatchActionResponse> =>
+    request('/tasks/batch-run', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
 
   batchDelete: (ids: number[]): Promise<BatchActionResponse> =>
     request('/tasks/batch-delete', {

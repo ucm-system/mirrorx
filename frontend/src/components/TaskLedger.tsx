@@ -1,8 +1,4 @@
-/**
- * 任务台账（V1 双栏 · 左列表）：
- * Tabs（全部/同步中/失败/仓库/定时 + 计数）→ 40px 行（状态点/ID/类型/路由/时间/状态）
- * → 行首 hover 复选框（批量）→ 底部分页。选中指示 = 左缘 2px 电蓝滑块（150ms）。
- */
+/** Responsive task ledger with dense desktop rows and readable mobile cards. */
 
 import {
   ArrowLeftIcon,
@@ -10,12 +6,15 @@ import {
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  CopyIcon,
   FolderOpenIcon,
+  InfoIcon,
   ListRestartIcon,
-  PlayIcon,
   PlusIcon,
+  TimerIcon,
   Trash2Icon,
 } from 'lucide-react';
+import { toast } from 'sonner';
 
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -35,7 +34,14 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
-import { fmtCompact } from '@/lib/format';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import {
+  HoverCard,
+  HoverCardContent,
+  HoverCardTrigger,
+} from '@/components/ui/hover-card';
+import { fmtCompact, formatBytes, formatEta } from '@/lib/format';
+import { copyText } from '@/lib/clipboard';
 import { cn } from '@/lib/utils';
 import { StatusBadge, TaskTypeBadge } from '@/components/StatusBadge';
 import type { SyncTask } from '@/types';
@@ -71,6 +77,72 @@ function statusDotClass(task: SyncTask): string {
   }
 }
 
+function ImageRoute({ task, src, dst }: { task: SyncTask; src: string; dst: string }) {
+  async function handleCopy() {
+    try {
+      await copyText(dst || '');
+      toast.success('目标镜像地址已复制');
+    } catch {
+      toast.error('复制失败，请检查浏览器剪贴板权限');
+    }
+  }
+
+  const copyButton = (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon-xs"
+      aria-label={`复制任务 ${task.id} 的目标镜像地址`}
+      title="复制目标镜像地址"
+      onClick={(event) => {
+        event.stopPropagation();
+        void handleCopy();
+      }}
+      className="shrink-0 text-muted-foreground hover:text-foreground md:-mr-1 md:opacity-0 md:group-hover/row:opacity-100 md:focus:opacity-100"
+    >
+      <CopyIcon />
+    </Button>
+  );
+
+  return (
+    <div className="min-w-0" title={`${src || '—'}\n${dst || '—'}`}>
+      <div className="flex items-start gap-1 md:hidden">
+        <div className="min-w-0 flex-1 space-y-1.5 text-xs leading-5">
+          <div className="flex gap-2">
+            <span className="shrink-0 text-muted-foreground">源</span>
+            <span className="min-w-0 break-all font-medium">{src || '—'}</span>
+          </div>
+          <div className="flex gap-2">
+            <span className="shrink-0 text-muted-foreground">目标</span>
+            <span className="min-w-0 break-all text-muted-foreground">{dst || '—'}</span>
+          </div>
+        </div>
+        {copyButton}
+      </div>
+
+      <div className="hidden min-w-0 items-center gap-1.5 whitespace-nowrap md:flex">
+        <span className="min-w-0 truncate text-[13px]">
+          {(() => {
+            const raw = src || '';
+            const slash = raw.lastIndexOf('/');
+            const prefix = slash >= 0 ? raw.slice(0, slash + 1) : '';
+            const fileName = slash >= 0 ? raw.slice(slash + 1) : raw;
+            return (
+              <>
+                {prefix && <span className="text-muted-foreground">{prefix}</span>}
+                <span className="font-medium text-foreground">{fileName || '—'}</span>
+              </>
+            );
+          })()}
+        </span>
+        <span aria-hidden className="shrink-0 text-[11px] text-muted-foreground">→</span>
+        <span className="min-w-0 truncate text-xs text-muted-foreground">{dst || '—'}</span>
+        {copyButton}
+      </div>
+    </div>
+  );
+}
+
 export function TaskLedger({
   tasks,
   loading,
@@ -89,6 +161,7 @@ export function TaskLedger({
   onToggleSelect,
   batchPending,
   onBatchDelete,
+  onBatchRun,
   onBatchCancel,
   onClearSelection,
   childActionsPending,
@@ -96,8 +169,7 @@ export function TaskLedger({
   onCancelChildren,
   onDeleteChildren,
   onBack,
-  onBatchRun,
-  batchRunPending,
+  onToggleSelectAll,
   onCreateEmpty,
   entrance,
   page,
@@ -124,6 +196,7 @@ export function TaskLedger({
   onToggleSelect: (id: number) => void;
   batchPending: boolean;
   onBatchDelete: () => void;
+  onBatchRun: () => void;
   onBatchCancel: () => void;
   onClearSelection: () => void;
   childActionsPending: boolean;
@@ -131,9 +204,8 @@ export function TaskLedger({
   onCancelChildren: () => void;
   onDeleteChildren: () => void;
   onBack: () => void;
-  onBatchRun: () => void;
-  batchRunPending: boolean;
-  /** 空态 CTA：打开新建任务表单 */
+  /** Toggle selection of every row on the current page. */
+  onToggleSelectAll: () => void;
   onCreateEmpty: () => void;
   entrance?: boolean;
   page: number;
@@ -145,18 +217,19 @@ export function TaskLedger({
 }) {
   const totalPages = Math.ceil(total / pageSize);
   const startItem = total === 0 ? 0 : (page - 1) * pageSize + 1;
-  const selectedIndex = tasks.findIndex((t) => t.id === selectedTaskId);
+  const endItem = Math.min(page * pageSize, total);
+  const allSelected = tasks.length > 0 && tasks.every((task) => selectedIds.has(task.id));
+  const someSelected = !allSelected && tasks.some((task) => selectedIds.has(task.id));
 
   return (
-    <section className="relative flex min-h-0 flex-col border-r" aria-label="任务列表">
-      {/* Tabs / 子任务视图控制条 */}
+    <section className="relative flex h-full min-h-0 flex-col bg-card" aria-label="任务列表" aria-busy={loading}>
       {isChildrenView ? (
-        <div className="flex h-10 shrink-0 items-center gap-2 border-b px-4">
+        <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1.5 sm:px-4">
           <Button variant="ghost" size="xs" title="返回全部任务" onClick={onBack}>
             <ArrowLeftIcon data-icon="inline-start" />
             返回
           </Button>
-          <h1 className="text-[13px] font-semibold">任务 #{parentId} 的子任务</h1>
+          <h2 className="text-[13px] font-semibold">任务 #{parentId} 的子任务</h2>
           <div className="ml-auto">
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -168,10 +241,7 @@ export function TaskLedger({
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
                 <DropdownMenuGroup>
-                  <DropdownMenuItem
-                    title="强制全量重跑（忽略增量，重新同步所有标签）"
-                    onSelect={onForceFullRun}
-                  >
+                  <DropdownMenuItem title="强制全量重跑（忽略增量，重新同步所有标签）" onSelect={onForceFullRun}>
                     <ListRestartIcon />
                     全量重跑
                   </DropdownMenuItem>
@@ -180,11 +250,7 @@ export function TaskLedger({
                     取消全部子任务
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    variant="destructive"
-                    title="删除全部子任务（父任务保留）"
-                    onSelect={onDeleteChildren}
-                  >
+                  <DropdownMenuItem variant="destructive" title="删除全部子任务（父任务保留）" onSelect={onDeleteChildren}>
                     <Trash2Icon />
                     删除全部子任务
                   </DropdownMenuItem>
@@ -194,133 +260,92 @@ export function TaskLedger({
           </div>
         </div>
       ) : (
-        <div role="tablist" aria-label="任务筛选" className="flex h-10 shrink-0 items-stretch gap-0.5 overflow-x-auto border-b px-4">
-          {TABS.map((tab) => {
-            const active = activeTab === tab.key;
-            const count =
-              tab.key === 'all'
-                ? tabCounts.all
-                : tab.key === 'running'
-                  ? tabCounts.running
-                  : tab.key === 'failed'
-                    ? tabCounts.failed
-                    : undefined;
-            return (
-              <button
-                key={tab.key}
-                role="tab"
-                type="button"
-                aria-selected={active}
-                onClick={() => onTabChange(tab.key)}
-                className={cn(
-                  'relative flex items-center whitespace-nowrap px-2.5 text-[13px] transition-colors',
-                  active
-                    ? 'font-medium text-foreground'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {tab.label}
-                {count !== undefined && (
-                  <span
-                    className={cn(
-                      'ml-1.5 font-mono text-[11px] tabular-nums',
-                      active ? 'text-foreground/80' : 'text-muted-foreground',
-                    )}
+        <Tabs value={activeTab} onValueChange={(value) => onTabChange(value as LedgerTab)} className="shrink-0 gap-0">
+          <div className="flex min-h-11 items-center border-b">
+            <TabsList variant="line" className="h-11 min-w-0 flex-1 justify-start gap-0 overflow-x-auto rounded-none px-2 py-0">
+              {TABS.map((tab) => {
+                const count = tab.key === 'all' ? tabCounts.all : tab.key === 'running' ? tabCounts.running : tab.key === 'failed' ? tabCounts.failed : undefined;
+                return (
+                  <TabsTrigger
+                    key={tab.key}
+                    value={tab.key}
+                    className="h-11 flex-none rounded-none px-2.5 text-[13px] after:bottom-0 after:bg-primary data-active:font-medium"
                   >
-                    {count}
-                  </span>
-                )}
-                {active && <span aria-hidden className="absolute inset-x-1.5 bottom-0 h-0.5 bg-primary" />}
-              </button>
-            );
-          })}
-          <Button
-            variant="ghost"
-            size="xs"
-            className="ml-auto self-center"
-            disabled={batchRunPending}
-            onClick={onBatchRun}
-            title="运行全部启用的定时/仓库任务"
-          >
-            <PlayIcon data-icon="inline-start" className="text-muted-foreground" />
-            全部运行
-          </Button>
-        </div>
+                    {tab.label}
+                    {count !== undefined && (
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">{count}</span>
+                    )}
+                  </TabsTrigger>
+                );
+              })}
+            </TabsList>
+          </div>
+        </Tabs>
       )}
 
-      {/* 错误条：API 失败不静默空，保留上次数据 */}
       {error && (
-        <div className="m-3 flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-          <span>加载失败：{error}</span>
-          <Button variant="ghost" size="xs" onClick={onRetry}>
-            重试
-          </Button>
+        <div role="alert" className="m-3 mb-0 flex items-center justify-between gap-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          <span>刷新失败：{error}{tasks.length > 0 ? '（当前显示上次成功加载的数据）' : ''}</span>
+          <Button variant="ghost" size="xs" onClick={onRetry}>重试</Button>
         </div>
       )}
 
-      {/* 分页加载时的静态细条（不做循环动画） */}
-      {pageLoading && !loading && (
-        <div className="h-0.5 shrink-0 bg-primary/40" aria-hidden />
-      )}
+      {pageLoading && !loading && <div className="h-0.5 shrink-0 bg-primary/50" aria-hidden />}
 
-      {/* 行区 */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         {loading ? (
-          <div aria-hidden>
+          <div aria-hidden className="p-3">
             {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
-              <div
-                key={i}
-                className="grid h-10 grid-cols-[18px_16px_56px_48px_minmax(0,1fr)_92px_minmax(96px,auto)] items-center gap-3 border-b px-3"
-              >
+              <div key={i} className="flex h-16 items-center gap-3 border-b md:h-12">
                 <Skeleton className="size-3.5" />
                 <Skeleton className="size-2 rounded-full" />
-                <Skeleton className="h-3.5 w-10" />
-                <Skeleton className="h-3.5 w-8" />
-                <Skeleton className="h-3.5 w-full max-w-56" />
+                <Skeleton className="h-3.5 flex-1" />
                 <Skeleton className="h-3.5 w-16" />
-                <Skeleton className="h-3.5 w-14" />
               </div>
             ))}
           </div>
-        ) : !error && tasks.length === 0 ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-10 text-center">
-            <div className="flex size-12 items-center justify-center rounded-md border border-input bg-card text-muted-foreground">
+        ) : tasks.length === 0 ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
+            <div className="flex size-11 items-center justify-center rounded-lg border bg-muted/50 text-muted-foreground">
               <PlusIcon className="size-5" />
             </div>
             <div>
               <p className="text-sm font-semibold">
-                {filtersActive ? '没有匹配的任务' : totalResults === 0 ? '暂无同步任务' : '当前页无数据'}
+                {error ? '任务列表加载失败' : filtersActive ? '没有匹配的任务' : totalResults === 0 ? '暂无同步任务' : '当前页无数据'}
               </p>
-              {filtersActive ? (
-                <p className="mt-1 text-xs text-muted-foreground">调整搜索或筛选条件后重试</p>
-              ) : totalResults === 0 ? (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  将镜像从源仓库同步到目标仓库，支持定时调度与批量导入
-                </p>
-              ) : null}
+              <p className="mt-1.5 max-w-md text-xs leading-5 text-muted-foreground">
+                {error ? '请检查后端连接后重试。' : filtersActive ? '调整搜索或筛选条件后重试。' : totalResults === 0 ? '创建单次、定时或仓库同步任务，镜像将通过队列安全传输。' : '返回上一页或调整每页数量。'}
+              </p>
             </div>
-            {!filtersActive && totalResults === 0 && (
-              <Button
-                size="sm"
-                className="mt-1 h-9 px-5 text-sm font-semibold"
-                onClick={onCreateEmpty}
-              >
+            {error ? (
+              <Button size="sm" variant="outline" onClick={onRetry}>重新加载</Button>
+            ) : !filtersActive && totalResults === 0 ? (
+              <Button size="sm" className="mt-1" onClick={onCreateEmpty}>
                 <PlusIcon data-icon="inline-start" />
                 新建第一个同步任务
               </Button>
-            )}
+            ) : null}
           </div>
         ) : (
-          !error && (
-            <div className="relative">
-              {/* 选中指示滑块（左缘 2px 电蓝，150ms 滑动） */}
-              {selectedIndex >= 0 && (
-                <span
-                  aria-hidden
-                  className="ledger-slider absolute left-0 top-0 z-10 h-10 w-0.5 bg-primary"
-                  style={{ transform: `translateY(${selectedIndex * 40}px)` }}
-                />
-              )}
+          <div role="table" aria-label="同步任务" aria-rowcount={total} className="relative">
+            <div role="rowgroup" className="hidden md:block">
+              <div role="row" className="grid h-9 grid-cols-[28px_14px_64px_64px_minmax(0,1fr)_100px_232px] items-center gap-2 border-b bg-muted/40 px-3 text-[11px] font-medium text-muted-foreground">
+                <span role="columnheader" className="flex justify-center">
+                  <Checkbox
+                    aria-label="全选当前页任务"
+                    checked={someSelected ? 'indeterminate' : allSelected}
+                    onCheckedChange={() => onToggleSelectAll()}
+                  />
+                </span>
+                <span role="columnheader" />
+                <span role="columnheader">编号</span>
+                <span role="columnheader">类型</span>
+                <span role="columnheader">镜像路由</span>
+                <span role="columnheader">最近运行</span>
+                <span role="columnheader">状态 / 进度</span>
+              </div>
+            </div>
+            <div role="rowgroup">
               {tasks.map((task, rowIndex) => {
                 const isRepoTask = task.task_type === 'repo';
                 const src = isRepoTask ? task.source_repo || task.source_image : task.source_image;
@@ -328,148 +353,191 @@ export function TaskLedger({
                 const selected = task.id === selectedTaskId;
                 const checked = selectedIds.has(task.id);
                 const cs = task.children_stats;
+                const isRepoParent = isRepoTask && !task.parent_id;
+                const isRunning = task.last_status === 'running';
+                const progress = isRunning ? task.sync_progress : undefined;
+                const parentTotal = isRepoParent && cs ? cs.total : 0;
+                const parentDone = isRepoParent && cs ? cs.success + cs.failed + cs.cancelled : 0;
+                const parentPercent = parentTotal > 0
+                  ? Math.min(99, Math.round((parentDone / parentTotal) * 100))
+                  : 0;
+                const statusBadge = task.status === 'paused'
+                  ? <StatusBadge status="paused" />
+                  : task.last_status
+                    ? <StatusBadge status={task.last_status} />
+                    : <span className="text-xs text-muted-foreground">未运行</span>;
                 return (
                   <div
                     key={task.id}
                     role="row"
                     aria-selected={selected}
-                    tabIndex={-1}
+                    data-task-id={task.id}
+                    tabIndex={0}
                     onClick={() => onSelectTask(task.id)}
+                    onKeyDown={(event) => {
+                      if (event.target !== event.currentTarget) return;
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        onSelectTask(task.id);
+                      }
+                    }}
                     className={cn(
-                      'group/row grid h-10 cursor-pointer grid-cols-[18px_16px_56px_48px_minmax(0,1fr)_92px_minmax(96px,auto)] items-center gap-3 border-b px-3 transition-colors duration-150',
+                      'group/row relative grid cursor-pointer grid-cols-[28px_14px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 border-b px-3 py-3 outline-none transition-colors duration-150 last:border-b-0 focus-visible:bg-accent/70 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 md:h-12 md:grid-cols-[28px_14px_64px_64px_minmax(0,1fr)_100px_232px] md:gap-2 md:py-0',
                       entrance && rowIndex < 4 && 'entrance',
-                      selected ? 'bg-card' : 'hover:bg-card/60',
+                      selected ? 'bg-accent/60' : 'hover:bg-accent/40',
                     )}
-                    style={
-                      entrance && rowIndex < 4
-                        ? { animationDelay: `${30 * rowIndex}ms` }
-                        : undefined
-                    }
+                    style={entrance && rowIndex < 4 ? { animationDelay: `${30 * rowIndex}ms` } : undefined}
                   >
-                    <span className="flex justify-center">
+                    {selected && <span aria-hidden className="absolute inset-y-0 left-0 w-0.5 bg-primary" />}
+                    <span role="cell" className="col-start-1 flex justify-center md:col-auto">
                       <Checkbox
                         aria-label={`选择任务 ${task.id}`}
                         checked={checked}
-                        onClick={(e) => e.stopPropagation()}
+                        onClick={(event) => event.stopPropagation()}
                         onCheckedChange={() => onToggleSelect(task.id)}
-                        className="opacity-0 transition-opacity group-hover/row:opacity-100 data-[state=checked]:opacity-100"
+                        className="opacity-100 transition-opacity md:opacity-0 md:group-hover/row:opacity-100 md:focus:opacity-100 md:data-[state=checked]:opacity-100"
                       />
                     </span>
-                    <span
-                      aria-hidden
-                      className={cn('size-[7px] rounded-full transition-colors duration-150', statusDotClass(task))}
-                    />
-                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                      #{task.id}
+                    <span role="cell" className="col-start-2 flex justify-center md:col-auto">
+                      <span aria-hidden className={cn('size-[7px] rounded-full transition-colors', statusDotClass(task))} />
                     </span>
-                    <TaskTypeBadge taskType={task.task_type} isChild={!!task.parent_id} />
-                    <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
-                      <span className="min-w-0 truncate text-[13px]">
-                        {(() => {
-                          const raw = src || '';
-                          const slash = raw.lastIndexOf('/');
-                          const prefix = slash >= 0 ? raw.slice(0, slash + 1) : '';
-                          const fileName = slash >= 0 ? raw.slice(slash + 1) : raw;
-                          return (
-                            <>
-                              {prefix && <span className="text-muted-foreground">{prefix}</span>}
-                              <span className="font-medium text-foreground">{fileName || '—'}</span>
-                            </>
-                          );
-                        })()}
-                      </span>
-                      <span aria-hidden className="shrink-0 text-[11px] text-muted-foreground">
-                        →
-                      </span>
-                      <span className="min-w-0 truncate text-xs text-muted-foreground">{dst || '—'}</span>
-                    </div>
-                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                    <span role="cell" className="col-start-3 font-mono text-xs text-muted-foreground tabular-nums md:col-auto">#{task.id}</span>
+                    <span role="cell" className="col-start-4 justify-self-end md:col-auto md:justify-self-auto">
+                      <TaskTypeBadge taskType={task.task_type} isChild={!!task.parent_id} />
+                    </span>
+                    <span role="cell" className="col-start-3 col-end-5 min-w-0 md:col-auto md:min-w-auto">
+                      <ImageRoute task={task} src={src || ''} dst={dst || ''} />
+                    </span>
+                    <span role="cell" className="col-start-3 font-mono text-[11px] text-muted-foreground tabular-nums md:col-auto md:text-xs">
                       {fmtCompact(task.last_run_time)}
                     </span>
-                    <div className="flex min-w-0 flex-col items-start justify-center leading-tight">
-                      {task.status === 'paused' ? (
-                        <StatusBadge status="paused" />
-                      ) : task.last_status ? (
-                        <StatusBadge status={task.last_status} />
+                    <span role="cell" className="col-start-4 flex min-w-0 items-center justify-end md:col-auto md:justify-start">
+                      <span className="flex w-[60px] shrink-0 items-center truncate">
+                        {statusBadge}
+                      </span>
+                      <span className="flex w-[74px] shrink-0 items-center justify-end gap-1.5 md:justify-start">
+                        {progress ? (
+                          <>
+                            <span data-progress-bar={task.id} aria-hidden className="h-1 w-10 shrink-0 overflow-hidden rounded-full bg-border">
+                              <span
+                                className="progress-fill-syncing block h-full rounded-full transition-[width] duration-300"
+                                style={{ width: `${Math.min(progress.percent, 100)}%` }}
+                              />
+                            </span>
+                            <span className="min-w-[26px] text-right font-mono text-[11px] text-info tabular-nums">
+                              {progress.percent}%
+                            </span>
+                          </>
+                        ) : parentTotal > 0 ? (
+                          <>
+                            <span data-progress-bar={task.id} aria-hidden className="h-1 w-10 shrink-0 overflow-hidden rounded-full bg-border">
+                              <span
+                                className={cn(
+                                  'block h-full rounded-full transition-[width] duration-300',
+                                  isRunning ? 'bg-info' : task.last_status === 'success' ? 'bg-success' : 'bg-muted-foreground/40',
+                                )}
+                                style={{ width: `${parentPercent}%` }}
+                              />
+                            </span>
+                            <span className="min-w-[26px] max-w-[40px] truncate text-right font-mono text-[11px] text-muted-foreground tabular-nums">
+                              {parentDone}/{parentTotal}
+                            </span>
+                          </>
+                        ) : null}
+                      </span>
+                      <span data-eta={task.id} className="flex w-[54px] shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+                        {progress ? (
+                          <>
+                            <TimerIcon className="size-3 shrink-0" />
+                            <span className="truncate">{formatEta(progress.percent, task.last_run_time)}</span>
+                          </>
+                        ) : null}
+                      </span>
+                      {progress ? (
+                        <HoverCard openDelay={150} closeDelay={100}>
+                          <HoverCardTrigger asChild>
+                            <button
+                              type="button"
+                              data-progress-trigger={task.id}
+                              title="同步详情（估算）"
+                              aria-label={`任务 ${task.id} 同步详情`}
+                              className="rounded-sm p-0.5 text-muted-foreground transition-colors hover:bg-info/10 hover:text-info focus-visible:outline-2 focus-visible:outline-info"
+                            >
+                              <InfoIcon className="block size-3.5" />
+                            </button>
+                          </HoverCardTrigger>
+                          <HoverCardContent align="end" className="w-64 p-3">
+                            <div className="text-xs">
+                              <div className="border-b border-border pb-1.5 text-[12px] font-semibold">同步详情</div>
+                              <div className="mt-1.5 space-y-1">
+                                <div className="flex justify-between gap-3">
+                                  <span className="text-muted-foreground">层数</span>
+                                  <span className="font-mono tabular-nums">{progress.layers_done}/{progress.layers_total} 层</span>
+                                </div>
+                                <div className="flex justify-between gap-3">
+                                  <span className="text-muted-foreground">大小</span>
+                                  <span className="font-mono tabular-nums">{formatBytes(progress.size_bytes)}</span>
+                                </div>
+                              </div>
+                              {progress.architectures.length > 0 && (
+                                <div className="mt-2 border-t border-dashed border-border pt-1.5">
+                                  <div className="mb-1 text-muted-foreground">架构</div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {progress.architectures.map((arch) => (
+                                      <span key={arch} className="rounded-sm border border-info/30 bg-info/10 px-1.5 py-px text-[10px] text-info">
+                                        {arch.replace(/^linux\//, '')}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </HoverCardContent>
+                        </HoverCard>
                       ) : null}
-                      {isRepoTask && !task.parent_id && cs && cs.total > 0 && (
-                        <span
-                          className={cn(
-                            'font-mono text-[11px] tabular-nums',
-                            cs.failed > 0 ? 'text-destructive' : 'text-muted-foreground',
-                          )}
-                        >
-                          {cs.success + cs.failed}/{cs.total}
-                        </span>
-                      )}
-                    </div>
+                    </span>
                   </div>
                 );
               })}
             </div>
-          )
+          </div>
         )}
       </div>
 
-      {/* 底部：分页 */}
-      <div className="flex shrink-0 items-center justify-between gap-3 border-t px-4 py-2 text-xs text-muted-foreground">
-        <span className="font-mono tabular-nums">
-          显示 {startItem} / {totalResults}
-        </span>
-        {total > 0 && totalPages > 1 && (
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground sm:px-4">
+        <span className="font-mono tabular-nums">{startItem}–{endItem} / {totalResults}</span>
+        {total > 0 && (
           <div className="flex items-center gap-1.5">
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              title="上一页"
-              disabled={page <= 1}
-              onClick={() => onPageChange(page - 1)}
-            >
-              <ChevronLeftIcon />
-            </Button>
-            <span className="font-mono tabular-nums">
-              {page}/{totalPages}
-            </span>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              title="下一页"
-              disabled={page >= totalPages}
-              onClick={() => onPageChange(page + 1)}
-            >
-              <ChevronRightIcon />
-            </Button>
-            <Select value={String(pageSize)} onValueChange={(v) => onPageSizeChange(Number(v))}>
+            {totalPages > 1 && (
+              <>
+                <Button variant="ghost" size="icon-xs" aria-label="上一页" title="上一页" disabled={page <= 1} onClick={() => onPageChange(page - 1)}>
+                  <ChevronLeftIcon />
+                </Button>
+                <span className="font-mono tabular-nums">{page}/{totalPages}</span>
+                <Button variant="ghost" size="icon-xs" aria-label="下一页" title="下一页" disabled={page >= totalPages} onClick={() => onPageChange(page + 1)}>
+                  <ChevronRightIcon />
+                </Button>
+              </>
+            )}
+            <Select value={String(pageSize)} onValueChange={(value) => onPageSizeChange(Number(value))}>
               <SelectTrigger aria-label="每页数量" size="sm" className="ml-1 shrink-0">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {PAGE_SIZES.map((size) => (
-                  <SelectItem key={size} value={String(size)}>
-                    {size} 条/页
-                  </SelectItem>
-                ))}
+                {PAGE_SIZES.map((size) => <SelectItem key={size} value={String(size)}>{size} 条/页</SelectItem>)}
               </SelectContent>
             </Select>
           </div>
         )}
       </div>
 
-      {/* 选中 >0 时浮出批量条（悬于分页条上方，不遮挡底部操作） */}
       {selectedIds.size > 0 && (
-        <div data-batch-bar className="absolute bottom-12 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-md border border-input bg-popover px-3 py-1.5">
-          <span className="mr-0.5 font-mono text-xs font-semibold text-primary tabular-nums">
-            已选 {selectedIds.size}
-          </span>
-          <Button variant="destructive" size="xs" disabled={batchPending} onClick={onBatchDelete}>
-            批量删除
-          </Button>
-          <Button variant="outline" size="xs" disabled={batchPending} onClick={onBatchCancel}>
-            批量取消
-          </Button>
-          <Button variant="ghost" size="xs" onClick={onClearSelection}>
-            取消
-          </Button>
+        <div data-batch-bar className="absolute bottom-14 left-1/2 z-20 flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-lg border bg-popover px-3 py-2 shadow-lg">
+          <span className="mr-0.5 font-mono text-xs font-semibold text-primary tabular-nums">已选 {selectedIds.size}</span>
+          <Button size="xs" disabled={batchPending} onClick={onBatchRun} title="入队选中的任务">批量运行</Button>
+          <Button variant="outline" size="xs" disabled={batchPending} onClick={onBatchCancel}>批量取消</Button>
+          <Button variant="destructive" size="xs" disabled={batchPending} onClick={onBatchDelete}>批量删除</Button>
+          <Button variant="ghost" size="xs" onClick={onClearSelection}>取消选择</Button>
         </div>
       )}
     </section>

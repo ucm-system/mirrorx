@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field, field_serializer
 
@@ -38,6 +38,20 @@ class ChildrenStats(BaseModel):
     total: int = 0
 
 
+class SyncProgress(BaseModel):
+    """Best-effort layer-based progress for a running sync.
+
+    ``percent`` = started layers / total layers (skopeo's non-TTY output
+    reveals layer starts, not byte counts), so it is an estimate and ETA
+    values derived from it must be presented as approximate.
+    """
+    percent: int = Field(ge=0, le=100, description="Started/total layers; capped at 99 until completion")
+    layers_total: int
+    layers_done: int
+    size_bytes: int = Field(description="Sum of layer sizes of the manifest variant skopeo syncs")
+    architectures: list[str] = Field(default_factory=list, description="Source image platforms; from the OCI index when multi-arch")
+
+
 class TaskCreate(BaseModel):
     """Schema for creating a new sync task."""
     source_image: Optional[str] = Field(None, min_length=1, description="Source image reference")
@@ -52,6 +66,38 @@ class TaskCreate(BaseModel):
     target_repo: Optional[str] = Field(None, description="Target repo prefix, e.g. registry.example.com/ascend")
     repo_scope: Optional[str] = Field(None, description="image (all tags of one image) or namespace (all repos under it)")
     tag_filter: Optional[str] = Field(None, description="Optional regex to filter tags")
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "source_image": "docker.io/library/nginx:latest",
+                    "target_image": "registry.example.com/project/nginx:latest",
+                    "task_type": "once",
+                    "status": "active",
+                    "src_tls_verify": True,
+                    "dest_tls_verify": True,
+                    "schedule": None,
+                },
+                {
+                    "source_image": "docker.io/library/redis:7-alpine",
+                    "target_image": "registry.example.com/project/redis:7-alpine",
+                    "task_type": "scheduled",
+                    "status": "active",
+                    "schedule": "0 2 * * *",
+                },
+                {
+                    "source_repo": "quay.io/ascend/vllm-ascend",
+                    "target_repo": "registry.example.com/ascend/vllm-ascend",
+                    "task_type": "repo",
+                    "repo_scope": "image",
+                    "tag_filter": "^v[0-9]+\\.",
+                    "status": "active",
+                    "schedule": "0 3 * * *",
+                },
+            ]
+        }
+    }
 
 
 class TaskUpdate(BaseModel):
@@ -75,18 +121,25 @@ class TaskResponse(BaseModel):
     source_image: str = ""
     target_image: str = ""
     schedule: Optional[str] = ""
-    task_type: str = "scheduled"
-    status: str
+    task_type: str = Field(default="scheduled", description="once, scheduled, or repo")
+    status: str = Field(description="Task lifecycle: active, paused, or completed")
     src_tls_verify: bool = True
     dest_tls_verify: bool = True
     last_run_time: Optional[datetime] = None
-    last_status: Optional[str] = ""
+    last_status: Optional[str] = Field(
+        default="",
+        description=(
+            "Latest queue/execution state: empty, queued, running, success, "
+            "failed, cancelled, or completed. Poll until it is no longer queued/running."
+        ),
+    )
     source_repo: Optional[str] = None
     target_repo: Optional[str] = None
     repo_scope: Optional[str] = None
     tag_filter: Optional[str] = None
     parent_id: Optional[int] = None
     children_stats: Optional[ChildrenStats] = None
+    sync_progress: Optional[SyncProgress] = None
     created_at: datetime
     updated_at: datetime
 
@@ -140,10 +193,18 @@ class BatchTaskCreate(BaseModel):
     tasks: list[TaskCreate] = Field(..., min_length=1, description="List of tasks to create")
 
 
+class BatchCreateFailure(BaseModel):
+    """One rejected item in an otherwise successful batch request."""
+
+    index: int
+    error: str
+    task_data: dict[str, Any]
+
+
 class BatchTaskResponse(BaseModel):
     """Schema returned for batch task creation."""
     created: list[TaskResponse]
-    failed: list[dict]  # [{index, error, task_data}]
+    failed: list[BatchCreateFailure]
     total_requested: int
     total_created: int
     total_failed: int
@@ -176,3 +237,30 @@ class PaginatedTasks(BaseModel):
     total: int
     skip: int
     limit: int
+
+
+class ConcurrencyStats(BaseModel):
+    max_concurrent: int
+    currently_running: int
+    running_task_ids: list[int]
+    slots_available: int
+
+
+class StatsResponse(BaseModel):
+    """Global counts for top-level tasks and current execution capacity."""
+
+    total: int
+    active: int
+    queued: int
+    paused: int
+    completed: int
+    success: int
+    failed: int
+    running: int
+    children_total: int
+    concurrency: ConcurrencyStats
+
+
+class CronDescriptionResponse(BaseModel):
+    expression: str = Field(examples=["0 2 * * *"])
+    description: str = Field(examples=["At 02:00 AM"])

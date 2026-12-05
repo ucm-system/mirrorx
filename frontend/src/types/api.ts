@@ -15,6 +15,15 @@ export interface ChildrenStats {
   total: number;
 }
 
+/** Best-effort layer progress for a running sync (estimate, not byte-accurate). */
+export interface SyncProgress {
+  percent: number;
+  layers_total: number;
+  layers_done: number;
+  size_bytes: number;
+  architectures: string[];
+}
+
 // ── Stats ─────────────────────────────────────────────────────
 
 export interface ConcurrencyInfo {
@@ -57,6 +66,8 @@ export interface SyncTask {
   tag_filter?: string | null;
   parent_id?: number | null;
   children_stats?: ChildrenStats | null;
+  /** Only present on running tasks whose inspect probe succeeded. */
+  sync_progress?: SyncProgress | null;
   created_at: string;
   updated_at: string;
 }
@@ -165,6 +176,8 @@ export interface BatchActionResponse {
 export interface HealthResponse {
   status: string;
   version: string;
+  /** Default target registry prefix (from DEFAULT_TARGET_REGISTRY env). */
+  default_target_registry?: string;
 }
 
 export interface CronDescribeResponse {

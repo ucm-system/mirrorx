@@ -65,7 +65,10 @@ class TaskRepository:
         if search:
             pattern = f"%{search}%"
             query = query.filter(
-                SyncTask.source_image.ilike(pattern) | SyncTask.target_image.ilike(pattern)
+                SyncTask.source_image.ilike(pattern)
+                | SyncTask.target_image.ilike(pattern)
+                | SyncTask.source_repo.ilike(pattern)
+                | SyncTask.target_repo.ilike(pattern)
             )
 
         total = query.count()

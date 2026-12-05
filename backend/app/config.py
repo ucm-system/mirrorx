@@ -18,6 +18,9 @@ class Settings(BaseSettings):
 
     # Application
     APP_VERSION: str = "1.0.0"
+    # Default target registry prefix for the web UI's "new task" form and the
+    # Agent API fallback. Set via DEFAULT_TARGET_REGISTRY env var.
+    DEFAULT_TARGET_REGISTRY: str = "registry.example.com/your-project"
 
     # Database
     DB_PATH: str = "data/sync.db"

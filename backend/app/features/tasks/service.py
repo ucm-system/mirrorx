@@ -25,13 +25,14 @@ class TaskService:
         self.db = db
         self.repo = TaskRepository(db)
 
-    def create_task(self, data: TaskCreate) -> SyncTask:
+    def create_task(self, data: TaskCreate, enqueue_once: bool = True) -> SyncTask:
         """Create a new sync task.
 
         scheduled: status='active', registered in APScheduler (cron required).
         repo: cron required only for scheduled repetition; a cron-less repo
               task runs once immediately (queued, like one-time tasks).
-        once: status='active', last_status='queued' (picked up by queue runner).
+        once: status='active', last_status='queued' when ``enqueue_once`` is
+              true. Agent imports can opt out and explicitly run the task later.
         """
         task_type = data.task_type.value if data.task_type else "scheduled"
 
@@ -56,12 +57,16 @@ class TaskService:
         # Create task in database
         task = self.repo.create(data)
 
-        # One-time semantics: 'once' tasks and cron-less repo tasks run immediately
-        if task_type == "once" or (task_type == "repo" and not task.schedule):
-            if task.status == "active":
-                task.last_status = "queued"
-                self.db.commit()
-                self.db.refresh(task)
+        # One-time semantics: active 'once' tasks and cron-less repo tasks are
+        # queued by default. Agent imports may create a once task without
+        # queueing it; no second run_task call is needed when queueing is on.
+        if task.status == "active" and (
+            (task_type == "once" and enqueue_once)
+            or (task_type == "repo" and not task.schedule)
+        ):
+            task.last_status = "queued"
+            self.db.commit()
+            self.db.refresh(task)
 
         # Schedule if active, cron-backed and not a one-off
         if task.status == "active" and task.task_type in ("scheduled", "repo") and task.schedule:
@@ -400,30 +405,65 @@ class TaskService:
         logger.info("Task %d cancelled while running", task_id)
         return "任务已取消"
 
-    def batch_run_tasks(self) -> int:
-        """Queue all active tasks for execution.
+    def batch_run_tasks(self, task_ids: Optional[List[int]] = None) -> dict:
+        """Queue tasks for execution.
 
-        Sets last_status='queued' for tasks that are not already running/queued
-        and whose status is 'active'. Excludes completed one-time tasks
-        since they shouldn't be re-executed.
+        Without ``task_ids``: queue every eligible active task (skips already
+        queued/running tasks and succeeded one-time tasks, matching the bulk
+        run-all behavior).
 
-        Queue runner picks them up one by one, respecting MAX_CONCURRENT_SYNCS=3.
+        With ``task_ids``: queue exactly the requested tasks and report
+        per-item results like batch delete/cancel. Explicit selection follows
+        single-run semantics, so re-running a succeeded once task is allowed.
+
+        Queue runner picks tasks up one by one, respecting MAX_CONCURRENT_SYNCS=3.
         Pure DB update - no asyncio.create_task.
         """
-        active_tasks = self.repo.list(status="active")[0]
-        count = 0
-        for task in active_tasks:
-            # Skip tasks that are already running/queued
-            if task.last_status in ("running", "queued"):
+        if task_ids is None:
+            active_tasks = self.repo.list(status="active")[0]
+            count = 0
+            for task in active_tasks:
+                # Skip tasks that are already running/queued
+                if task.last_status in ("running", "queued"):
+                    continue
+                # Skip completed one-time tasks — they shouldn't be re-executed
+                if task.task_type == "once" and task.last_status == "success":
+                    continue
+                task.last_status = "queued"
+                count += 1
+            self.db.commit()
+            logger.info("Queued %d tasks for execution", count)
+            return {
+                "total": count,
+                "succeeded": count,
+                "failed": 0,
+                "results": [],
+            }
+
+        results = []
+        succeeded = 0
+        for task_id in task_ids:
+            task = self.repo.get(task_id)
+            if not task:
+                results.append({"id": task_id, "success": False, "error": f"Task {task_id} not found"})
                 continue
-            # Skip completed one-time tasks — they shouldn't be re-executed
-            if task.task_type == "once" and task.last_status == "success":
+            if task.status == "paused":
+                results.append({"id": task_id, "success": False, "error": "task is paused — resume it first"})
+                continue
+            if task.last_status in ("running", "queued"):
+                results.append({"id": task_id, "success": False, "error": f"task is already {task.last_status}"})
                 continue
             task.last_status = "queued"
-            count += 1
+            results.append({"id": task_id, "success": True, "error": None})
+            succeeded += 1
         self.db.commit()
-        logger.info("Queued %d tasks for execution", count)
-        return count
+        logger.info("Batch run: queued %d/%d selected tasks", succeeded, len(task_ids))
+        return {
+            "total": len(task_ids),
+            "succeeded": succeeded,
+            "failed": len(task_ids) - succeeded,
+            "results": results,
+        }
 
     async def _run_task_async(self, task_id: int, force: bool = False) -> None:
         """Execute sync task (internal use by queue runner only)."""

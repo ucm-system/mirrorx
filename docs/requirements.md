@@ -1,4 +1,10 @@
-# MirrorX 需求文档
+# MirrorX 需求文档（历史基线）
+
+> **文档状态：历史需求记录，不是当前实现规范。**
+>
+> 本文保留项目早期的业务目标、内部网络地址和部署假设，用于追溯需求来源。文中的 React 18/纯 CSS、代理只走环境变量、Cron 说明由前端静态展示、单次任务立即执行、Linux 根目录启动脚本等描述均可能已被后续实现替代，不应作为开发或自动化调用依据。
+>
+> 当前架构见 [`DESIGN.md`](DESIGN.md)，文档入口见 [`README.md`](README.md)，接口字段以运行实例的 `/openapi.json` 为准，完整 Agent 操作语义以 `/llms-full.txt`（源文件 [`../frontend/public/llms-full.txt`](../frontend/public/llms-full.txt)）为准。
 
 ## 项目概述
 

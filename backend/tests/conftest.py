@@ -113,7 +113,7 @@ def mock_sync_success():
         finished_at=datetime.now(timezone.utc),
     )
 
-    with patch("app.sync_engine.sync_image", new=AsyncMock(return_value=result)):
+    with patch("app.execution.sync_image", new=AsyncMock(return_value=result)):
         yield result
 
 
@@ -130,7 +130,7 @@ def mock_sync_failure():
         finished_at=datetime.now(timezone.utc),
     )
 
-    with patch("app.sync_engine.sync_image", new=AsyncMock(return_value=result)):
+    with patch("app.execution.sync_image", new=AsyncMock(return_value=result)):
         yield result
 
 
