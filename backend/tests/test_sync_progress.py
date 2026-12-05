@@ -339,8 +339,8 @@ class TestProgressSnapshot:
             }
         try:
             progress = get_sync_progress(9996)
-            # (750 - 250) bytes over ~10s
-            assert progress["rate_bytes_per_sec"] == 50
+            # (750 - 250) bytes over ~10s；dt 含测试执行抖动，用区间断言
+            assert 40 <= progress["rate_bytes_per_sec"] <= 50
             assert progress["percent"] == 75
         finally:
             with _state_lock:
