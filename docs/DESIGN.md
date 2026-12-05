@@ -687,7 +687,10 @@ skopeo 非 TTY 输出不暴露字节级进度，因此进度是**估算值**，�
 
 1. **元数据探针**：同步开始前执行 `skopeo inspect`（默认变体的层数与大小）与 `skopeo inspect --raw`（OCI index 的平台列表与子清单 digest）。因 `copy --all` 复制**全部平台**，多架构源的层数/大小会对**所有子清单求和**（逐个 `inspect --raw <ref>@<digest>`，上限 24 个；任一失败则回退默认变体），与真实工作量对齐。探针各子调用 30s 总超时，失败返回 None，不阻断同步；探针流量不接入 `--src-proxy`（copy 专属 flag）。
 2. **进度注册表**：`execution.py` 内存注册表按任务 ID 保存层数/大小/架构与已开始的层 digest 集合；`_output_cb` 解析 `Copying blob sha256:` 行并按 digest 去重（重试与多架构会重复打印）。`percent = started/total`，完成前封顶 99。执行结束即清理，不落库。
-3. **API 暴露**：运行中任务在 `GET /api/tasks`、`GET /api/tasks/{id}` 响应挂可选 `sync_progress`（照 `children_stats` 先例）；SSE 行帧附带可选 `progress` 字段。UI 必须把由该数据推导的 ETA 标注为"约"，inspect 失败时优雅降级（不渲染进度条）。repo 父任务不参与（其进度来自 `children_stats`）。
+3. **速率显示**：`GET /api/tasks/stats` 附带 `network.rx_bps/tx_bps`——按网卡监控方式
+   采样容器 `/proc/net/dev` 字节计数差分（排除 lo、重置钳零），得到部署级真实吞吐；
+   任务级速率为滑窗估算，两者均在 UI 标注为估算值。
+4. **API 暴露**：运行中任务在 `GET /api/tasks`、`GET /api/tasks/{id}` 响应挂可选 `sync_progress`（照 `children_stats` 先例）；SSE 行帧附带可选 `progress` 字段。UI 必须把由该数据推导的 ETA 标注为"约"，inspect 失败时优雅降级（不渲染进度条）。repo 父任务不参与（其进度来自 `children_stats`）。
 
 ---
 

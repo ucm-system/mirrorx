@@ -310,6 +310,9 @@ While an image task is running, `GET /api/tasks` and `GET /api/tasks/{id}` may c
 - Treat it as an ESTIMATE. skopeo's non-TTY output only reveals which layers have started copying, so `percent = layers_done / layers_total` (capped at 99 until completion). Derive any ETA client-side from `percent` and `last_run_time`, and present it as approximate.
 - For multi-arch sources, `layers_total` and `size_bytes` sum ALL platforms in the index (each child manifest is fetched and aggregated), matching what `skopeo copy --all` actually copies. `architectures` lists the platforms parsed from the index. If child manifest fetches fail, the totals fall back to the default variant.
 - The field is absent when the inspect probe fails (unknown registry, timeout, non-JSON output), when the task is not running, and for repo parents — parents expose child progress via `children_stats` instead.
+- `rate_bytes_per_sec` is a sliding-window download-rate estimate (bytes of newly
+  started layers per second over the last ~6-15s); null when unknown. It is an
+  ESTIMATE and cannot be attributed to a single task when syncs run concurrently.
 - The SSE log stream attaches the same object as an optional `progress` field on line frames.
 
 ## 7. Logs and SSE

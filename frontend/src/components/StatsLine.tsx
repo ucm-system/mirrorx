@@ -1,6 +1,9 @@
 /** Compact inline task counts; deliberately not a card dashboard. */
 
+import { ArrowDownToLineIcon } from 'lucide-react';
+
 import { useAnimatedNumber } from '@/hooks/useAnimatedNumber';
+import { formatBytes } from '@/lib/format';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import type { ChildrenStats, StatsResponse } from '@/types';
@@ -108,6 +111,27 @@ export function StatsLine({
         <span className="font-mono tabular-nums">
           槽位 {concurrency.currently_running}/{concurrency.max_concurrent}
         </span>
+        {/* 网卡式真实吞吐（/proc/net/dev 采样；非 Linux 下不可用则隐藏） */}
+        {stats?.network?.rx_bps != null && stats.network.rx_bps > 0 && (
+          <>
+            <span aria-hidden className="text-border">·</span>
+            <span
+              className="flex items-center gap-1 font-mono tabular-nums text-info"
+              title="容器网络吞吐（真实速率，含管理流量）"
+            >
+              <ArrowDownToLineIcon className="size-3" />
+              {formatBytes(stats.network.rx_bps)}/s
+            </span>
+          </>
+        )}
+        {stats?.network?.tx_bps != null && stats.network.tx_bps > 0 && (
+          <span
+            className="font-mono tabular-nums text-info"
+            title="容器网络吞吐（推送到目标仓库）"
+          >
+            ↑ {formatBytes(stats.network.tx_bps)}/s
+          </span>
+        )}
         {serviceState && (
           <>
             <span aria-hidden className="text-border">·</span>

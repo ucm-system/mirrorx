@@ -241,6 +241,13 @@ async def inspect_image_metadata(image_ref: str, *, tls_verify: bool = True) -> 
         for layer in layers_data
         if isinstance(layer, dict)
     )
+    # digest -> size, feeds the download-rate estimate (output blob lines
+    # carry digests; joining with this map yields per-layer bytes).
+    blob_sizes: dict[str, int] = {
+        str(layer["Digest"]): int(layer.get("Size") or layer.get("size") or 0)
+        for layer in layers_data
+        if isinstance(layer, dict) and layer.get("Digest")
+    }
 
     architectures: list[str] = []
     child_manifests: list[str] = []
@@ -290,6 +297,11 @@ async def inspect_image_metadata(image_ref: str, *, tls_verify: bool = True) -> 
                     for layer in child["layers"]
                     if isinstance(layer, dict)
                 )
+                for layer in child["layers"]:
+                    if isinstance(layer, dict) and layer.get("digest"):
+                        blob_sizes[str(layer["digest"])] = int(
+                            layer.get("size") or layer.get("Size") or 0
+                        )
             else:
                 all_children_ok = False
         if all_children_ok:
@@ -304,6 +316,8 @@ async def inspect_image_metadata(image_ref: str, *, tls_verify: bool = True) -> 
         "layers_total": layers_total,
         "size_bytes": size_bytes,
         "architectures": architectures,
+        # digest -> layer size (bytes), for download-rate estimation
+        "blob_sizes": blob_sizes,
     }
 
 

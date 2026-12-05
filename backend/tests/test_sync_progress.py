@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -69,6 +70,7 @@ class TestInspectImageMetadata:
             "layers_total": 2,
             "size_bytes": 300,
             "architectures": ["linux/amd64"],
+            "blob_sizes": {"sha256:a": 100, "sha256:b": 200},
         }
 
     async def test_multi_arch_index_sums_all_platform_layers(self):
@@ -242,15 +244,23 @@ class TestOutputProgressTracking:
                 finished_at=datetime.now(timezone.utc),
             )
 
-        metadata = {"layers_total": 4, "size_bytes": 1000, "architectures": ["linux/amd64"]}
+        metadata = {
+            "layers_total": 4,
+            "size_bytes": 1000,
+            "architectures": ["linux/amd64"],
+            "blob_sizes": {"aaa": 100, "bbb": 150},
+        }
         with patch("app.execution.sync_image", fake_sync), \
              patch("app.execution.inspect_image_metadata", AsyncMock(return_value=metadata)):
             await execute_sync(task.id, force=True)
 
         progress = captured["progress"]
         assert progress["layers_done"] == 2
-        assert progress["percent"] == 50
+        # byte-weighted: (100 + 150) / 1000
+        assert progress["percent"] == 25
         assert progress["architectures"] == ["linux/amd64"]
+        # rate needs a >=6s window; the sync finished in ms
+        assert progress["rate_bytes_per_sec"] is None
         # Registry entry is gone once the execution finishes
         assert get_sync_progress(task.id) is None
 
@@ -281,13 +291,16 @@ class TestOutputProgressTracking:
 
 
 class TestProgressSnapshot:
-    def test_caps_percent_at_99(self):
+    def test_bytes_weighted_percent_caps_at_99(self):
         with _state_lock:
             _sync_progress[9999] = {
                 "layers_total": 2,
-                "size_bytes": 10,
+                "size_bytes": 1000,
                 "architectures": [],
-                "started_digests": {"a", "b"},
+                "blob_sizes": {"a": 500, "b": 500},
+                "started": {"a", "b"},
+                "cum_bytes": 1000,
+                "history": [(time.monotonic(), 1000)],
             }
         try:
             assert get_sync_progress(9999)["percent"] == 99
@@ -295,19 +308,76 @@ class TestProgressSnapshot:
             with _state_lock:
                 _sync_progress.pop(9999, None)
 
+    def test_layer_ratio_fallback_without_blob_sizes(self):
+        with _state_lock:
+            _sync_progress[9997] = {
+                "layers_total": 4,
+                "size_bytes": 1000,
+                "architectures": [],
+                "started": {"a", "b"},
+                "cum_bytes": 0,
+                "history": [(time.monotonic(), 0)],
+            }
+        try:
+            # no blob_sizes -> layer-based percent (2/4)
+            assert get_sync_progress(9997)["percent"] == 50
+        finally:
+            with _state_lock:
+                _sync_progress.pop(9997, None)
+
+    def test_rate_from_sliding_window(self):
+        now = time.monotonic()
+        with _state_lock:
+            _sync_progress[9996] = {
+                "layers_total": 4,
+                "size_bytes": 1000,
+                "architectures": [],
+                "blob_sizes": {"a": 250, "b": 250, "c": 250},
+                "started": {"a", "b", "c"},
+                "cum_bytes": 750,
+                "history": [(now - 10, 250)],
+            }
+        try:
+            progress = get_sync_progress(9996)
+            # (750 - 250) bytes over ~10s
+            assert progress["rate_bytes_per_sec"] == 50
+            assert progress["percent"] == 75
+        finally:
+            with _state_lock:
+                _sync_progress.pop(9996, None)
+
+    def test_rate_none_before_window(self):
+        with _state_lock:
+            _sync_progress[9995] = {
+                "layers_total": 4,
+                "size_bytes": 1000,
+                "architectures": [],
+                "blob_sizes": {"a": 250},
+                "started": {"a"},
+                "cum_bytes": 250,
+                "history": [(time.monotonic(), 0)],
+            }
+        try:
+            assert get_sync_progress(9995)["rate_bytes_per_sec"] is None
+        finally:
+            with _state_lock:
+                _sync_progress.pop(9995, None)
+
     def test_zero_total_returns_none(self):
         with _state_lock:
-            _sync_progress[9998] = {
+            _sync_progress[9994] = {
                 "layers_total": 0,
                 "size_bytes": 0,
                 "architectures": [],
-                "started_digests": set(),
+                "started": set(),
+                "cum_bytes": 0,
+                "history": [(time.monotonic(), 0)],
             }
         try:
-            assert get_sync_progress(9998) is None
+            assert get_sync_progress(9994) is None
         finally:
             with _state_lock:
-                _sync_progress.pop(9998, None)
+                _sync_progress.pop(9994, None)
 
 
 class TestApiSyncProgress:
@@ -318,7 +388,9 @@ class TestApiSyncProgress:
                 "layers_total": 12,
                 "size_bytes": 1288490188,
                 "architectures": ["linux/amd64", "linux/arm64"],
-                "started_digests": {"a", "b", "c", "d", "e"},
+                "started": {"a", "b", "c", "d", "e"},
+                "cum_bytes": 0,
+                "history": [(time.monotonic(), 0)],
             }
         try:
             items = client.get("/api/tasks").json()["items"]

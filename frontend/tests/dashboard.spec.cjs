@@ -46,6 +46,7 @@ const RUNNING_PROGRESS_TASK = {
     layers_done: 5,
     size_bytes: 1288490188,
     architectures: ["linux/amd64", "linux/arm64"],
+    rate_bytes_per_sec: 47185920,
   },
 };
 
@@ -113,6 +114,7 @@ async function mockApi(page, { tasks = [BASE_TASK], childTasks = [], stats = BAS
           running_task_ids: [],
           slots_available: 3 - running,
         },
+        network: { rx_bps: 47185920, tx_bps: 40894464 },
       });
     }
     if (path === "/api/tasks/cron/describe") {
@@ -327,6 +329,8 @@ test.describe("MirrorX Dashboard", () => {
     await page.goto("/");
     // 数字与单位分属不同节点（b + 文本），按分段断言
     await expect(page.getByText("槽位 0/3")).toBeVisible();
+    await expect(page.getByText("45.0 MB/s")).toBeVisible();
+    await expect(page.getByText("↑ 39.0 MB/s")).toBeVisible();
     await expect(page.getByText("任务").first()).toBeVisible();
     await expect(page.getByText("同步中").first()).toBeVisible();
     await expect(page.getByText("排队").first()).toBeVisible();
@@ -677,7 +681,6 @@ test.describe("MirrorX Dashboard", () => {
     await expect(eta).toBeVisible();
     await expect(eta).toHaveText(/\S/);
     await expect(page.locator('[data-progress-bar="1"]')).toBeVisible();
-
     const box = await row.boundingBox();
     expect(Math.round(box.height)).toBe(48);
   });
@@ -691,6 +694,7 @@ test.describe("MirrorX Dashboard", () => {
     await expect(page.getByText("同步详情")).toBeVisible();
     await expect(page.getByText("5/12 层", { exact: true })).toBeVisible();
     await expect(page.getByText("1.2 GB", { exact: true })).toBeVisible();
+    await expect(page.getByText("≈ 45.0 MB/s")).toBeVisible();
     await expect(page.getByText("amd64", { exact: true })).toBeVisible();
     await expect(page.getByText("arm64", { exact: true })).toBeVisible();
   });

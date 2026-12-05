@@ -212,11 +212,13 @@ _COPYING_BLOB_RE = re.compile(r"Copying blob sha256:([0-9a-fA-F]{2,64})")
 
 
 def get_sync_progress(task_id: int) -> dict | None:
-    """Snapshot of best-effort layer progress for a running sync.
+    """Snapshot of best-effort progress for a running sync.
 
     Progress is an ESTIMATE: skopeo's non-TTY output only reveals which
-    layers have started copying, so percent = started/total layers. The UI
-    must present any ETA derived from this as approximate.
+    layers have started copying. When per-layer sizes are known (inspect
+    probe succeeded), percent is byte-weighted and a sliding-window
+    download-rate estimate (bytes of newly started layers / elapsed time)
+    is included; both must be presented as approximate by the UI.
     """
     with _state_lock:
         progress = _sync_progress.get(task_id)
@@ -225,13 +227,42 @@ def get_sync_progress(task_id: int) -> dict | None:
         total = progress["layers_total"]
         if total <= 0:
             return None
-        done = len(progress["started_digests"])
+
+        now = time.monotonic()
+        done = len(progress["started"])
+        cum_now = progress["cum_bytes"]
+
+        # Advance the sliding window even without new blob starts, and trim
+        # samples older than a minute.
+        history: list[tuple[float, int]] = progress["history"]
+        history.append((now, cum_now))
+        while len(history) > 2 and now - history[0][0] > 60:
+            history.pop(0)
+
+        # Byte-weighted percent when layer sizes are known — smoother than
+        # the per-layer count. Fall back to the layer ratio otherwise.
+        total_bytes = progress["size_bytes"]
+        if progress.get("blob_sizes") and total_bytes > 0:
+            percent = min(99, round(cum_now / total_bytes * 100))
+        else:
+            percent = min(99, round(done / total * 100))
+
+        # Rate estimate from the newest sample that is at least ~6s old.
+        rate = None
+        for ts, cum in reversed(history):
+            dt = now - ts
+            if dt >= 6:
+                if cum_now > cum:
+                    rate = int((cum_now - cum) / dt)
+                break
+
         return {
-            "percent": min(99, round(done / total * 100)),
+            "percent": percent,
             "layers_total": total,
             "layers_done": done,
-            "size_bytes": progress["size_bytes"],
+            "size_bytes": total_bytes,
             "architectures": list(progress["architectures"]),
+            "rate_bytes_per_sec": rate,
         }
 
 
@@ -340,10 +371,15 @@ async def _execute_locked(task_id: int, on_output=None, force: bool = False, pre
                 """Track layer progress, append to stream buffer, call callback."""
                 match = _COPYING_BLOB_RE.search(line)
                 if match:
+                    digest = match.group(1).lower()
                     with _state_lock:
                         progress = _sync_progress.get(task_id)
-                        if progress is not None:
-                            progress["started_digests"].add(match.group(1).lower())
+                        if progress is not None and digest not in progress["started"]:
+                            progress["started"][digest] = time.monotonic()
+                            progress["cum_bytes"] += progress["blob_sizes"].get(digest, 0)
+                            progress["history"].append(
+                                (time.monotonic(), progress["cum_bytes"])
+                            )
                 with _stream_lock:
                     buf = _stream_buffers.get(task_id)
                     if buf is not None:
@@ -371,8 +407,9 @@ async def _execute_locked(task_id: int, on_output=None, force: bool = False, pre
             if metadata:
                 _sync_progress[task_id] = {
                     **metadata,
-                    "started_digests": set(),
-                    "started_at": time.monotonic(),
+                    "started": {},
+                    "cum_bytes": 0,
+                    "history": [(time.monotonic(), 0)],
                 }
                 logger.info(
                     "Task %d progress tracking: %d layers, %d bytes, %s",

@@ -22,6 +22,8 @@ export interface SyncProgress {
   layers_done: number;
   size_bytes: number;
   architectures: string[];
+  /** Sliding-window download-rate estimate (bytes/s); null when unknown. */
+  rate_bytes_per_sec?: number | null;
 }
 
 // ── Stats ─────────────────────────────────────────────────────
@@ -31,6 +33,12 @@ export interface ConcurrencyInfo {
   currently_running: number;
   running_task_ids?: number[];
   slots_available: number;
+}
+
+/** Deployment-wide NIC throughput (real bytes/s; null when unavailable). */
+export interface NetworkRate {
+  rx_bps?: number | null;
+  tx_bps?: number | null;
 }
 
 /** Response of GET /api/tasks/stats. */
@@ -45,6 +53,7 @@ export interface StatsResponse {
   running: number;
   children_total: number;
   concurrency: ConcurrencyInfo;
+  network?: NetworkRate | null;
 }
 
 // ── Task Types ────────────────────────────────────────────────

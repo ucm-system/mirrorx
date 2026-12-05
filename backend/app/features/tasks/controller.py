@@ -72,6 +72,7 @@ def get_task_stats(service: TaskService = Depends(get_task_service)):
     This endpoint is separate from paginated list for performance.
     """
     from app.execution import get_running_count, get_running_tasks, MAX_CONCURRENT_SYNCS
+    from app.netstats import sample_network_rate
 
     stats = service.get_stats()
 
@@ -82,6 +83,10 @@ def get_task_stats(service: TaskService = Depends(get_task_service)):
         "running_task_ids": get_running_tasks(),
         "slots_available": MAX_CONCURRENT_SYNCS - get_running_count(),
     }
+
+    # NIC-style network throughput (real bytes/s; None on non-Linux)
+    rx_bps, tx_bps = sample_network_rate()
+    stats["network"] = {"rx_bps": rx_bps, "tx_bps": tx_bps}
 
     return stats
 

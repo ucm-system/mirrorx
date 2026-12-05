@@ -478,6 +478,12 @@ export function TaskLedger({
                                   <span className="text-muted-foreground">大小</span>
                                   <span className="font-mono tabular-nums">{formatBytes(progress.size_bytes)}</span>
                                 </div>
+                                {progress.rate_bytes_per_sec ? (
+                                  <div className="flex justify-between gap-3">
+                                    <span className="text-muted-foreground">速率</span>
+                                    <span className="font-mono tabular-nums">≈ {formatBytes(progress.rate_bytes_per_sec)}/s</span>
+                                  </div>
+                                ) : null}
                               </div>
                               {progress.architectures.length > 0 && (
                                 <div className="mt-2 border-t border-dashed border-border pt-1.5">

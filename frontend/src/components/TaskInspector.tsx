@@ -204,6 +204,9 @@ function InspectorLogs({
           {runningLog && liveProgress && (
             <span className="font-normal text-info tabular-nums">
               {liveProgress.percent}% · {formatEta(liveProgress.percent, selectedLog?.started_at)}
+              {liveProgress.rate_bytes_per_sec ? (
+                <> · ↓ {formatBytes(liveProgress.rate_bytes_per_sec)}/s</>
+              ) : null}
             </span>
           )}
           <span className="ml-auto flex items-center gap-1.5 font-normal">

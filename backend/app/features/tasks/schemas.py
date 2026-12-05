@@ -45,11 +45,15 @@ class SyncProgress(BaseModel):
     reveals layer starts, not byte counts), so it is an estimate and ETA
     values derived from it must be presented as approximate.
     """
-    percent: int = Field(ge=0, le=100, description="Started/total layers; capped at 99 until completion")
+    percent: int = Field(ge=0, le=100, description="Byte-weighted progress; capped at 99 until completion")
     layers_total: int
     layers_done: int
-    size_bytes: int = Field(description="Sum of layer sizes of the manifest variant skopeo syncs")
+    size_bytes: int = Field(description="Sum of layer sizes across the manifests skopeo syncs")
     architectures: list[str] = Field(default_factory=list, description="Source image platforms; from the OCI index when multi-arch")
+    rate_bytes_per_sec: Optional[int] = Field(
+        default=None,
+        description="Sliding-window download-rate estimate in bytes/s; null when unknown",
+    )
 
 
 class TaskCreate(BaseModel):
@@ -246,6 +250,13 @@ class ConcurrencyStats(BaseModel):
     slots_available: int
 
 
+class NetworkRate(BaseModel):
+    """Deployment-wide NIC throughput (real bytes/s; None when unavailable)."""
+
+    rx_bps: Optional[int] = Field(default=None, description="Receive bytes/s (downloads from sources)")
+    tx_bps: Optional[int] = Field(default=None, description="Transmit bytes/s (uploads to targets)")
+
+
 class StatsResponse(BaseModel):
     """Global counts for top-level tasks and current execution capacity."""
 
@@ -259,6 +270,7 @@ class StatsResponse(BaseModel):
     running: int
     children_total: int
     concurrency: ConcurrencyStats
+    network: Optional[NetworkRate] = None
 
 
 class CronDescriptionResponse(BaseModel):
