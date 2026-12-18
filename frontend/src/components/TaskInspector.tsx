@@ -27,7 +27,7 @@ import {
   taskKeys,
 } from '@/hooks/useTasks';
 import { copyText } from '@/lib/clipboard';
-import { fmtCompact, fmtDuration, formatBytes, formatEta } from '@/lib/format';
+import { effectiveProgressPercent, fmtCompact, fmtDuration, formatBytes, formatEta } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { StatusBadge, TaskTypeBadge } from '@/components/StatusBadge';
 import type { SyncLog, SyncProgress, SyncTask } from '@/types';
@@ -167,6 +167,7 @@ function InspectorLogs({
       : [];
   const historyLines = selectedLog?.output ? selectedLog.output.split('\n') : [];
   const lines = runningLog ? liveLines : historyLines;
+  const livePercent = liveProgress ? effectiveProgressPercent(liveProgress) : 0;
   const copyValue = runningLog && hasLive ? liveOutput.join('\n') : (selectedLog?.output ?? '');
   const summaryMeta = selectedLog
     ? `${fmtCompact(selectedLog.started_at)} → ${fmtCompact(selectedLog.finished_at)} · ${fmtDuration(selectedLog.started_at, selectedLog.finished_at)}`
@@ -203,7 +204,7 @@ function InspectorLogs({
           {runningLog && streamState === 'error' && <span className="font-normal text-warning">已断线</span>}
           {runningLog && liveProgress && (
             <span className="font-normal text-info tabular-nums">
-              {liveProgress.percent}% · {formatEta(liveProgress.percent, selectedLog?.started_at)}
+              {livePercent}% · {formatEta(livePercent, selectedLog?.started_at)}
               {liveProgress.rate_bytes_per_sec ? (
                 <> · ↓ {formatBytes(liveProgress.rate_bytes_per_sec)}/s</>
               ) : null}

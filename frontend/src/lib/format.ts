@@ -73,6 +73,26 @@ export function formatEta(
   return formatSeconds(remainingSec);
 }
 
+/**
+ * 用于进度条和 ETA 的有效百分比。
+ *
+ * 后端按已开始层的字节权重计算 percent；若该值上报为 0 但 layers_done
+ * 已有进展（例如 digest 映射失败），则回退到层数比例，避免界面一直停在
+ * 0% 和"估算中…"。回退值沿用后端的 99 上限，完成前不显示 100%。
+ */
+export function effectiveProgressPercent(progress: {
+  percent: number;
+  layers_done: number;
+  layers_total: number;
+}): number {
+  const percent = Number.isFinite(progress.percent) ? progress.percent : 0;
+  if (percent > 0) return Math.min(100, percent);
+  if (progress.layers_total > 0 && progress.layers_done > 0) {
+    return Math.min(99, Math.round((progress.layers_done / progress.layers_total) * 100));
+  }
+  return 0;
+}
+
 function formatSeconds(totalSeconds: number): string {
   const s = Math.max(1, Math.round(totalSeconds));
   if (s < 60) return `${s}s`;

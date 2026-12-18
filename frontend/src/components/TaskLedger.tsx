@@ -40,7 +40,7 @@ import {
   HoverCardContent,
   HoverCardTrigger,
 } from '@/components/ui/hover-card';
-import { fmtCompact, formatBytes, formatEta } from '@/lib/format';
+import { effectiveProgressPercent, fmtCompact, formatBytes, formatEta } from '@/lib/format';
 import { copyText } from '@/lib/clipboard';
 import { cn } from '@/lib/utils';
 import { StatusBadge, TaskTypeBadge } from '@/components/StatusBadge';
@@ -356,6 +356,7 @@ export function TaskLedger({
                 const isRepoParent = isRepoTask && !task.parent_id;
                 const isRunning = task.last_status === 'running';
                 const progress = isRunning ? task.sync_progress : undefined;
+                const progressPercent = progress ? effectiveProgressPercent(progress) : 0;
                 const parentTotal = isRepoParent && cs ? cs.total : 0;
                 const parentDone = isRepoParent && cs ? cs.success + cs.failed + cs.cancelled : 0;
                 const parentPercent = parentTotal > 0
@@ -421,11 +422,11 @@ export function TaskLedger({
                             <span data-progress-bar={task.id} aria-hidden className="h-1 w-10 shrink-0 overflow-hidden rounded-full bg-border">
                               <span
                                 className="progress-fill-syncing block h-full rounded-full transition-[width] duration-300"
-                                style={{ width: `${Math.min(progress.percent, 100)}%` }}
+                                style={{ width: `${Math.min(progressPercent, 100)}%` }}
                               />
                             </span>
                             <span className="min-w-[26px] text-right font-mono text-[11px] text-info tabular-nums">
-                              {progress.percent}%
+                              {progressPercent}%
                             </span>
                           </>
                         ) : parentTotal > 0 ? (
@@ -449,7 +450,7 @@ export function TaskLedger({
                         {progress ? (
                           <>
                             <TimerIcon className="size-3 shrink-0" />
-                            <span className="truncate">{formatEta(progress.percent, task.last_run_time)}</span>
+                            <span className="truncate">{formatEta(progressPercent, task.last_run_time)}</span>
                           </>
                         ) : null}
                       </span>

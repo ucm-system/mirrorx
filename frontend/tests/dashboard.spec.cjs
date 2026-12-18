@@ -50,6 +50,18 @@ const RUNNING_PROGRESS_TASK = {
   },
 };
 
+const RUNNING_ZERO_PERCENT_TASK = {
+  ...RUNNING_PROGRESS_TASK,
+  sync_progress: {
+    percent: 0,
+    layers_total: 10,
+    layers_done: 3,
+    size_bytes: 1288490188,
+    architectures: ["linux/amd64", "linux/arm64"],
+    rate_bytes_per_sec: null,
+  },
+};
+
 const BASE_STATS = {
   total: 1,
   active: 1,
@@ -685,6 +697,19 @@ test.describe("MirrorX Dashboard", () => {
     expect(Math.round(box.height)).toBe(48);
   });
 
+  test("zero percent falls back to the layer ratio for row progress and ETA", async ({ page }) => {
+    await mockApi(page, { tasks: [RUNNING_ZERO_PERCENT_TASK] });
+    await page.goto("/");
+    await page.waitForSelector('[role="row"][data-task-id]');
+
+    const row = page.locator('[role="row"][data-task-id]').first();
+    await expect(row).toContainText("30%");
+    const eta = row.locator('[data-eta="1"]');
+    await expect(eta).toBeVisible();
+    await expect(eta).not.toContainText("估算中…");
+    await expect(eta).toHaveText(/\S/);
+  });
+
   test("hovering the progress shows layer, size and architecture metadata", async ({ page }) => {
     await mockApi(page, { tasks: [RUNNING_PROGRESS_TASK] });
     await page.goto("/");
@@ -725,6 +750,23 @@ test.describe("MirrorX Dashboard", () => {
 
     await expect(drawer(page)).toContainText("42%", { timeout: 5000 });
     await expect(drawer(page)).toContainText("42% ·");
+  });
+
+  test("SSE zero percent falls back to the layer ratio in the inspector header", async ({ page }) => {
+    await mockApi(page, {
+      tasks: [{ ...BASE_TASK, last_status: "running" }],
+      logs: [{ ...LOG_ENTRY, status: "running", finished_at: null }],
+    });
+    await page.route("**/api/tasks/1/logs/stream", (route) => route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: 'data: {"line":"Copying blob sha256:abc123","progress":{"percent":0,"layers_total":10,"layers_done":3,"size_bytes":1288490188,"architectures":["linux/amd64","linux/arm64"]}}\n\n',
+    }));
+    await page.goto("/");
+    await openDrawerOnFirstRow(page);
+
+    await expect(drawer(page)).toContainText("30% ·", { timeout: 5000 });
+    await expect(drawer(page)).not.toContainText("估算中…");
   });
 
   test("live2d pet toggles via footer button and Shift+L", async ({ page }) => {
